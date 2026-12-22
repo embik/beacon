@@ -21,6 +21,7 @@ export beacon-config-default, parse-beacon-config, load-beacon-config
 data ServerConfig = {
   host: String,
   port: Nat,
+  workers: Nat,
   max-header-bytes: Nat,
   max-body-bytes: Nat,
   keep-alive: Bool,
@@ -86,6 +87,7 @@ server-config-default: ServerConfig
 server-config-default = ServerConfig
   { host = "127.0.0.1"
   , port = 8080
+  , workers = 4
   , max-header-bytes = 1048576
   , max-body-bytes = 10485760
   , keep-alive = True
@@ -179,23 +181,27 @@ parse-server-section tbl =
   let d = server-config-default in
   bind-res (opt-string "server.host" "host" d.host tbl) (\host ->
   bind-res (opt-nat "server.port" "port" d.port tbl) (\port ->
+  bind-res (opt-nat "server.workers" "workers" d.workers tbl) (\workers ->
   bind-res (opt-nat "server.max_header_bytes" "max_header_bytes" d.max-header-bytes tbl) (\max-hdr ->
   bind-res (opt-nat "server.max_body_bytes" "max_body_bytes" d.max-body-bytes tbl) (\max-body ->
   bind-res (opt-bool "server.keep_alive" "keep_alive" d.keep-alive tbl) (\keep-alive ->
   bind-res (opt-nat "server.max_requests_per_conn" "max_requests_per_conn" d.max-requests-per-conn tbl) (\max-reqs ->
     if port == 0 || port > 65535 then
       Err (ConfigInvalidField "server.port" "must be between 1 and 65535")
+    else if workers == 0 then
+      Err (ConfigInvalidField "server.workers" "must be at least 1")
     else if string-byte-length host == 0 then
       Err (ConfigInvalidField "server.host" "must not be empty")
     else
       Ok (ServerConfig
         { host = host
         , port = port
+        , workers = workers
         , max-header-bytes = max-hdr
         , max-body-bytes = max-body
         , keep-alive = keep-alive
         , max-requests-per-conn = max-reqs
-        })))))))
+        }))))))))
 
 parse-static-section: List (String, TomlValue) -> Result ConfigError StaticConfig
 parse-static-section tbl =

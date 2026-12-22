@@ -106,59 +106,77 @@ flush-tx-buf conn tx-buf tx-pos =
       Err _ -> (False, conn)
       Ok (_, conn2) -> (True, conn2)
 
--- Drain any body data queued by H2 flow control.
+-- Drain any body data queued by H2 flow control, accumulating into tx-buf and flushing in batches.
 #[diverges]
-drain-h2-data: forall r. H2Conn -> TlsConn r -> Bytes -> U32 -> [IO, MVar] (Bool, TlsConn r)
-drain-h2-data h2 conn tx-buf tx-cap = do
-  wr <- h2-conn-flush-data h2 16384 (bytes-data tx-buf) 0 tx-cap
-  let _ = hold-bytes tx-buf wr.wr-tx-pos
-  if eq-u32 wr.wr-tx-pos 0 then (True, conn)
-    else case flush-tx-buf conn tx-buf wr.wr-tx-pos of
+drain-h2-data: forall r. H2Conn -> TlsConn r -> Bytes -> U32 -> U32 -> [IO, MVar] (Bool, TlsConn r)
+drain-h2-data h2 conn tx-buf tx-pos tx-cap = do
+  let flush-watermark = wrapping-sub-u32 tx-cap 32768
+  if ge-u32 tx-pos flush-watermark then
+    case flush-tx-buf conn tx-buf tx-pos of
       (False, conn2) -> (False, conn2)
-      (True, conn2) -> drain-h2-data h2 conn2 tx-buf tx-cap
+      (True, conn2) -> drain-h2-data h2 conn2 tx-buf 0 tx-cap
+    else do
+      wr <- h2-conn-flush-data h2 16384 (bytes-data tx-buf) tx-pos tx-cap
+      let _ = hold-bytes tx-buf wr.wr-tx-pos
+      if eq-u32 wr.wr-tx-pos tx-pos then
+        flush-tx-buf conn tx-buf tx-pos
+        else
+          drain-h2-data h2 conn tx-buf wr.wr-tx-pos tx-cap
 
 #[diverges]
-feed-h2-buffer: forall r. StaticConfig -> H2Conn -> TlsConn r -> Bytes -> U32 -> U32 -> Bytes -> U32 -> [IO, MVar] (Bool, Bytes, TlsConn r)
-feed-h2-buffer st-cfg h2 conn rx-buf rx-off rx-len tx-buf tx-cap =
+feed-h2-buffer: forall r. StaticConfig -> H2Conn -> TlsConn r -> Bytes -> U32 -> U32 -> Bytes -> U32 -> U32 -> [IO, MVar] (Bool, Bytes, TlsConn r)
+feed-h2-buffer st-cfg h2 conn rx-buf rx-off rx-len tx-buf tx-pos tx-cap =
   if ge-u32 rx-off rx-len then
-    (True, bytes-new 0, conn)
+    case drain-h2-data h2 conn tx-buf tx-pos tx-cap of
+      (ok, conn2) -> (ok, bytes-new 0, conn2)
   else do
-    fr <- h2-conn-feed h2 (bytes-data rx-buf) rx-off rx-len (bytes-data tx-buf) 0 tx-cap
-    let _ = hold-bytes rx-buf (hold-bytes tx-buf fr.fr-status)
-    let next-off = wrapping-add-u32 rx-off fr.fr-consumed
-    if eq-u32 fr.fr-status h2-feed-headers-ready then do
-        let hdrs-addr = h2-conn-decoded-hdrs-addr h2
-        let text-addr = h2-conn-decoded-text-addr h2
-        hcnt <- h2-conn-decoded-hdr-count h2
-        (method, path) <- extract-h2-headers hdrs-addr text-addr 0 hcnt "GET" "/"
-        resp <- handle-static-parts st-cfg method path
-        let body = resp-body resp
-        let status-u16 = nat-to-u16-clamped (resp-status resp)
-        let body-len-u32 = nat-to-u32-clamped (bytes-len body)
-        wr <- h2-conn-send-response h2 fr.fr-stream-id status-u16 (bytes-data body) body-len-u32 (bytes-data tx-buf) fr.fr-tx-pos tx-cap
-        let _ = hold-bytes body (hold-bytes tx-buf wr.wr-tx-pos)
-        case flush-tx-buf conn tx-buf wr.wr-tx-pos of
-          (False, conn2) -> (False, bytes-new 0, conn2)
-          (True, conn2) -> case drain-h2-data h2 conn2 tx-buf tx-cap of
-            (False, conn3) -> (False, bytes-new 0, conn3)
-            (True, conn3) ->
-              if eq-u32 fr.fr-consumed 0 then
-                (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), conn3)
-              else
-                feed-h2-buffer st-cfg h2 conn3 rx-buf next-off rx-len tx-buf tx-cap
-      else if eq-u32 fr.fr-status h2-feed-goaway || eq-u32 fr.fr-status h2-feed-error then
-        case flush-tx-buf conn tx-buf fr.fr-tx-pos of
-          (_, conn2) -> (False, bytes-new 0, conn2)
-      else
-        case flush-tx-buf conn tx-buf fr.fr-tx-pos of
-          (False, conn2) -> (False, bytes-new 0, conn2)
-          (True, conn2) -> case drain-h2-data h2 conn2 tx-buf tx-cap of
-            (False, conn3) -> (False, bytes-new 0, conn3)
-            (True, conn3) ->
-              if eq-u32 fr.fr-status h2-feed-need-more || eq-u32 fr.fr-consumed 0 then
-                (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), conn3)
-              else
-                feed-h2-buffer st-cfg h2 conn3 rx-buf next-off rx-len tx-buf tx-cap
+    let feed-watermark = wrapping-sub-u32 tx-cap 65536
+    if ge-u32 tx-pos feed-watermark then
+      case flush-tx-buf conn tx-buf tx-pos of
+        (False, conn2) -> (False, bytes-new 0, conn2)
+        (True, conn2) -> feed-h2-buffer st-cfg h2 conn2 rx-buf rx-off rx-len tx-buf 0 tx-cap
+      else do
+        fr <- h2-conn-feed h2 (bytes-data rx-buf) rx-off rx-len (bytes-data tx-buf) tx-pos tx-cap
+        let _ = hold-bytes rx-buf (hold-bytes tx-buf fr.fr-status)
+        let next-off = wrapping-add-u32 rx-off fr.fr-consumed
+        if eq-u32 fr.fr-status h2-feed-headers-ready then do
+            let hdrs-addr = h2-conn-decoded-hdrs-addr h2
+            let text-addr = h2-conn-decoded-text-addr h2
+            hcnt <- h2-conn-decoded-hdr-count h2
+            (method, path) <- extract-h2-headers hdrs-addr text-addr 0 hcnt "GET" "/"
+            resp <- handle-static-parts st-cfg method path
+            let body = resp-body resp
+            let status-u16 = nat-to-u16-clamped (resp-status resp)
+            let body-len-u32 = nat-to-u32-clamped (bytes-len body)
+            let need = wrapping-add-u32 body-len-u32 256
+            let avail = saturating-sub-u32 tx-cap fr.fr-tx-pos
+            if gt-u32 fr.fr-tx-pos 0 && lt-u32 avail need then
+              case flush-tx-buf conn tx-buf fr.fr-tx-pos of
+                (False, conn2) -> (False, bytes-new 0, conn2)
+                (True, conn2) -> do
+                  wr <- h2-conn-send-response h2 fr.fr-stream-id status-u16 (bytes-data body) body-len-u32 (bytes-data tx-buf) 0 tx-cap
+                  let _ = hold-bytes body (hold-bytes tx-buf wr.wr-tx-pos)
+                  if eq-u32 fr.fr-consumed 0 then
+                    case drain-h2-data h2 conn2 tx-buf wr.wr-tx-pos tx-cap of
+                      (ok, conn3) -> (ok, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), conn3)
+                    else
+                      feed-h2-buffer st-cfg h2 conn2 rx-buf next-off rx-len tx-buf wr.wr-tx-pos tx-cap
+              else do
+                wr <- h2-conn-send-response h2 fr.fr-stream-id status-u16 (bytes-data body) body-len-u32 (bytes-data tx-buf) fr.fr-tx-pos tx-cap
+                let _ = hold-bytes body (hold-bytes tx-buf wr.wr-tx-pos)
+                if eq-u32 fr.fr-consumed 0 then
+                  case drain-h2-data h2 conn tx-buf wr.wr-tx-pos tx-cap of
+                    (ok, conn2) -> (ok, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), conn2)
+                  else
+                    feed-h2-buffer st-cfg h2 conn rx-buf next-off rx-len tx-buf wr.wr-tx-pos tx-cap
+          else if eq-u32 fr.fr-status h2-feed-goaway || eq-u32 fr.fr-status h2-feed-error then
+            case flush-tx-buf conn tx-buf fr.fr-tx-pos of
+              (_, conn2) -> (False, bytes-new 0, conn2)
+          else if eq-u32 fr.fr-status h2-feed-need-more || eq-u32 fr.fr-consumed 0 then
+            case drain-h2-data h2 conn tx-buf fr.fr-tx-pos tx-cap of
+              (ok, conn2) -> (ok, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), conn2)
+          else
+            feed-h2-buffer st-cfg h2 conn rx-buf next-off rx-len tx-buf fr.fr-tx-pos tx-cap
 
 #[diverges]
 serve-h2-loop: forall r. StaticConfig -> H2Conn -> TlsConn r -> Bytes -> Bytes -> U32 -> [IO, MVar] (TlsConn r)
@@ -169,14 +187,14 @@ serve-h2-loop st-cfg h2 conn rx-buf tx-buf tx-cap = case tls-read conn 16384 of
     else
       let combined = if bytes-len rx-buf == 0 then chunk else bytes-concat (Cons rx-buf (Cons chunk Nil)) in
       let rx-len = nat-to-u32-clamped (bytes-len combined) in
-      case feed-h2-buffer st-cfg h2 conn2 combined 0 rx-len tx-buf tx-cap of
+      case feed-h2-buffer st-cfg h2 conn2 combined 0 rx-len tx-buf 0 tx-cap of
         (False, _, conn3) -> conn3
         (True, rem, conn3) -> serve-h2-loop st-cfg h2 conn3 rem tx-buf tx-cap
 
 serve-h2-conn: forall r. StaticConfig -> TlsConn r -> [IO, MVar] (TlsConn r)
 serve-h2-conn st-cfg conn = do
   h2 <- h2-conn-new h2-role-server 128
-  let tx-cap-nat = 262144
+  let tx-cap-nat = 524288
   let tx-cap = nat-to-u32-clamped tx-cap-nat
   let tx-buf = bytes-new tx-cap-nat
   pos <- h2-conn-write-initial-settings h2 (bytes-data tx-buf) 0 tx-cap
@@ -244,11 +262,25 @@ accept-tls-loop listener tls-cfg st-cfg = case net-accept listener of
       ignore (tls-close conn-end)
       accept-tls-loop listener tls-cfg st-cfg
 
-listen-and-serve-tls-alpn: HttpServerConfig -> CryptoTlsConfig -> String -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-listen-and-serve-tls-alpn _ tls-cfg host port st-cfg =
+foreign import ccall "fork" c-fork: [IO] I32
+
+#[diverges]
+fork-tls-workers: Nat -> Listener -> CryptoTlsConfig -> StaticConfig -> [IO, MVar] Result String Unit
+fork-tls-workers remaining listener tls-cfg st-cfg =
+  if remaining <= 1 then
+    accept-tls-loop listener tls-cfg st-cfg
+  else do
+    pid <- c-fork
+    if eq-i32 pid 0 then
+      accept-tls-loop listener tls-cfg st-cfg
+      else
+        fork-tls-workers (saturating-sub remaining 1) listener tls-cfg st-cfg
+
+listen-and-serve-tls-alpn: HttpServerConfig -> CryptoTlsConfig -> String -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+listen-and-serve-tls-alpn _ tls-cfg host port workers st-cfg =
   case net-listen host (nat-to-u64-clamped port) of
     Err _ -> Err "tls server: failed to bind listener"
     Ok listener -> do
-      res <- accept-tls-loop listener tls-cfg st-cfg
+      res <- fork-tls-workers workers listener tls-cfg st-cfg
       ignore (net-listener-close listener)
       res
