@@ -12,9 +12,11 @@ max_requests_per_conn = 0
 root = "./public"
 index = "index.html"
 
-# Reserved for Milestone 2 (ACME / TLS)
+# TLS 1.3 (supports ALPN h2 + http/1.1)
 [tls]
 enabled = false
+cert = ""
+key = ""
 
 [acme]
 enabled = false

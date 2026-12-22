@@ -3,8 +3,10 @@
 import acme/client
 import acme/types
 import beacon/config
+import beacon/h2
 import beacon/log
 import beacon/static
+import beacon/tls
 import data/bool
 import data/list
 import data/nat
@@ -42,36 +44,58 @@ build-http-config srv =
   let c2 = http-server-config-with-keep-alive srv.keep-alive c1 in
   http-server-config-with-max-requests srv.max-requests-per-conn c2
 
-run-server: BeaconConfig -> [IO] Int
+run-server: BeaconConfig -> [IO, MVar] Int
 run-server cfg =
   case acme-validate-config cfg.acme of
     Err ae -> do
       log-error (acme-error-message ae)
       1
     Ok _ ->
-      if cfg.tls.enabled || cfg.acme.enabled then do
-        log-error "beacon: TLS and ACME are planned for Milestone 2; set tls.enabled = false and acme.enabled = false"
+      if cfg.acme.enabled then do
+        log-error "beacon: ACME is planned for Milestone 2; set acme.enabled = false or configure [tls] cert/key"
         1
       else do
         let srv = cfg.server
         let st = cfg.static
         let http-cfg = build-http-config srv
-        log-info (string-concat-all
-          (Cons "beacon listening on http://"
-          (Cons srv.host
-          (Cons ":"
-          (Cons (string-from-nat srv.port)
-          (Cons " (root: "
-          (Cons st.root
-          (Cons ")" Nil))))))))
-        res <- http-listen-and-serve-with http-cfg srv.host srv.port 0 (static-handler st)
-        case res of
-          Ok _ -> 0
-          Err err -> do
-            log-error (http-server-error-message err)
-            1
+        if cfg.tls.enabled then do
+            tls-res <- load-server-tls-config cfg.tls
+            case tls-res of
+              Err msg -> do
+                log-error msg
+                1
+              Ok tls-cfg -> do
+                log-info (string-concat-all
+                  (Cons "beacon listening on https://"
+                  (Cons srv.host
+                  (Cons ":"
+                  (Cons (string-from-nat srv.port)
+                  (Cons " (h2, http/1.1; root: "
+                  (Cons st.root
+                  (Cons ")" Nil))))))))
+                res <- listen-and-serve-tls-alpn http-cfg tls-cfg srv.host srv.port st
+                case res of
+                  Ok _ -> 0
+                  Err err -> do
+                    log-error err
+                    1
+          else do
+            log-info (string-concat-all
+              (Cons "beacon listening on http://"
+              (Cons srv.host
+              (Cons ":"
+              (Cons (string-from-nat srv.port)
+              (Cons " (root: "
+              (Cons st.root
+              (Cons ")" Nil))))))))
+            res <- http-listen-and-serve-with http-cfg srv.host srv.port 0 (static-handler st)
+            case res of
+              Ok _ -> 0
+              Err err -> do
+                log-error (http-server-error-message err)
+                1
 
-main: [IO] Int
+main: [IO, MVar] Int
 main = do
   args-res <- process-args
   case args-res of

@@ -33,7 +33,9 @@ data StaticConfig = {
 }
 
 data TlsConfig = {
-  enabled: Bool
+  enabled: Bool,
+  cert: String,
+  key: String
 }
 
 data BeaconConfig = {
@@ -97,7 +99,11 @@ static-config-default = StaticConfig
   }
 
 tls-config-default: TlsConfig
-tls-config-default = TlsConfig { enabled = False }
+tls-config-default = TlsConfig
+  { enabled = False
+  , cert = ""
+  , key = ""
+  }
 
 beacon-config-default: BeaconConfig
 beacon-config-default = BeaconConfig
@@ -205,7 +211,12 @@ parse-tls-section: List (String, TomlValue) -> Result ConfigError TlsConfig
 parse-tls-section tbl =
   let d = tls-config-default in
   bind-res (opt-bool "tls.enabled" "enabled" d.enabled tbl) (\enabled ->
-    Ok (TlsConfig { enabled = enabled }))
+  bind-res (opt-string "tls.cert" "cert" d.cert tbl) (\cert ->
+  bind-res (opt-string "tls.key" "key" d.key tbl) (\key ->
+    if enabled && (string-byte-length cert == 0 || string-byte-length key == 0) then
+      Err (ConfigInvalidField "tls" "tls.cert and tls.key must be set when tls.enabled = true")
+    else
+      Ok (TlsConfig { enabled = enabled, cert = cert, key = key }))))
 
 parse-acme-section: List (String, TomlValue) -> Result ConfigError AcmeConfig
 parse-acme-section tbl =

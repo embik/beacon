@@ -14,7 +14,7 @@ import effect/fs
 import effect/http/server
 import text/http
 
-export static-handler
+export static-handler, handle-static-parts
 
 -- Reject unsafe request paths before joining with the configured static root.
 has-unsafe-bytes: Bytes -> Nat -> Bool
@@ -80,10 +80,8 @@ handle-resolved cfg target head-only = do
           serve-file (path-join target (path-from-string cfg.index)) head-only
       FileIsOther -> http-response-error status-forbidden "403 forbidden"
 
-handle-static-request: StaticConfig -> HttpWireRequest -> [IO] HttpWireResponse
-handle-static-request cfg req =
-  let method = req-method req in
-  let path = req-path req in
+handle-static-parts: StaticConfig -> String -> String -> [IO] HttpWireResponse
+handle-static-parts cfg method path =
   if method == method-get || method == method-head then
     let head-only = method == method-head in
     case resolve-safe-path cfg path of
@@ -95,6 +93,9 @@ handle-static-request cfg req =
   else
     let r = http-response-error status-method-not-allowed "405 method not allowed" in
     resp-with-header r "Allow" "GET, HEAD"
+
+handle-static-request: StaticConfig -> HttpWireRequest -> [IO] HttpWireResponse
+handle-static-request cfg req = handle-static-parts cfg (req-method req) (req-path req)
 
 static-handler: StaticConfig -> HttpHandler
 static-handler cfg = http-handler-func (\req -> handle-static-request cfg req)

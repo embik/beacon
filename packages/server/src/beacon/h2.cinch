@@ -1,0 +1,254 @@
+-- TLS 1.3 listener with ALPN dispatch: HTTP/2 (`net/http/v2/conn`) and HTTP/1.1 fallback.
+
+import beacon/config (StaticConfig)
+import beacon/log
+import beacon/static (handle-static-parts)
+import crypto/tls (TlsConfig as CryptoTlsConfig, tls-state-negotiated-protocol)
+import data/bool
+import data/bytes
+import data/bytes/build (bytes-concat)
+import data/list
+import data/machine
+import data/nat
+import data/option
+import data/result
+import data/string
+import effect/http/server (HttpServerConfig)
+import effect/net (Listener, Socket, net-listen, net-accept, net-close, net-listener-close)
+import effect/tls (TlsConn, tls-server, tls-read, tls-write, tls-close, tls-connection-state)
+import net/http/hpack/codec (HpackHeader, hpack-header-read-at)
+import net/http/types (hdr-method, hdr-path)
+import net/http/v2/conn
+import prim/atomic (raw-load-u8)
+import text/http
+
+export listen-and-serve-tls-alpn
+
+-- ---------------------------------------------------------------------------
+-- Small conversion and buffer helpers.
+-- ---------------------------------------------------------------------------
+
+nat-to-u64-clamped: Nat -> U64
+nat-to-u64-clamped n = case checked-nat-to-i64 n of
+  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
+  None -> max-bound-u64
+
+nat-to-u32-clamped: Nat -> U32
+nat-to-u32-clamped n = wrapping-u64-to-u32 (nat-to-u64-clamped n)
+
+nat-to-u16-clamped: Nat -> U16
+nat-to-u16-clamped n = wrapping-u64-to-u16 (nat-to-u64-clamped n)
+
+u32-to-nat: U32 -> Nat
+u32-to-nat u =
+  let i = u32-to-i64 u in
+  if i < 0 then 0 else nat-from-i64 i
+
+slice-bytes: Bytes -> Nat -> Nat -> Bytes
+slice-bytes b start stop =
+  if start <= stop && stop <= bytes-len b then
+    let out = bytes-new (stop - start) in
+    let _ = bytes-copy-range out b 0 start (stop - start) in
+    out
+  else bytes-new 0
+
+#[inline(never)]
+hold-bytes: forall a. Bytes -> a -> a
+hold-bytes b res =
+  let _ = bytes-len b in
+  res
+
+copy-ptr-into-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
+copy-ptr-into-bytes addr dst i len =
+  if i >= len then ()
+  else do
+    b <- raw-load-u8 (wrapping-add-i64 addr (wrapping-u64-to-i64 (nat-to-u64-clamped i)))
+    let _ = if i < bytes-len dst then bytes-set-u8 dst i b else ()
+    copy-ptr-into-bytes addr dst (i + 1) len
+
+read-ptr-string: I64 -> U32 -> U32 -> [MVar] String
+read-ptr-string base-addr off len =
+  let n = u32-to-nat len in
+  if n == 0 then ""
+  else do
+    let dst = bytes-new n
+    copy-ptr-into-bytes (wrapping-add-i64 base-addr (u32-to-i64 off)) dst 0 n
+    case string-from-bytes dst of
+      Some s -> s
+      None -> ""
+
+-- ---------------------------------------------------------------------------
+-- HTTP/2 header extraction and connection loop.
+-- ---------------------------------------------------------------------------
+
+extract-h2-headers: I64 -> I64 -> U32 -> U32 -> String -> String -> [MVar] (String, String)
+extract-h2-headers hdrs-addr text-addr i count cur-method cur-path =
+  if ge-u32 i count then (cur-method, cur-path)
+  else do
+    h <- hpack-header-read-at hdrs-addr i
+    let nxt = wrapping-add-u32 i 1
+    if eq-u8 h.hh-known hdr-method then do
+        m <- read-ptr-string text-addr h.hh-val-off h.hh-val-len
+        extract-h2-headers hdrs-addr text-addr nxt count m cur-path
+      else if eq-u8 h.hh-known hdr-path then do
+        p <- read-ptr-string text-addr h.hh-val-off h.hh-val-len
+        extract-h2-headers hdrs-addr text-addr nxt count cur-method p
+      else
+        extract-h2-headers hdrs-addr text-addr nxt count cur-method cur-path
+
+flush-tx-buf: forall r. TlsConn r -> Bytes -> U32 -> [IO] (Bool, TlsConn r)
+flush-tx-buf conn tx-buf tx-pos =
+  let n = u32-to-nat tx-pos in
+  if n == 0 then (True, conn)
+  else
+    let frame = slice-bytes tx-buf 0 n in
+    case tls-write conn frame of
+      Err _ -> (False, conn)
+      Ok (_, conn2) -> (True, conn2)
+
+-- Drain any body data queued by H2 flow control.
+#[diverges]
+drain-h2-data: forall r. H2Conn -> TlsConn r -> Bytes -> U32 -> [IO, MVar] (Bool, TlsConn r)
+drain-h2-data h2 conn tx-buf tx-cap = do
+  wr <- h2-conn-flush-data h2 16384 (bytes-data tx-buf) 0 tx-cap
+  let _ = hold-bytes tx-buf wr.wr-tx-pos
+  if eq-u32 wr.wr-tx-pos 0 then (True, conn)
+    else case flush-tx-buf conn tx-buf wr.wr-tx-pos of
+      (False, conn2) -> (False, conn2)
+      (True, conn2) -> drain-h2-data h2 conn2 tx-buf tx-cap
+
+#[diverges]
+feed-h2-buffer: forall r. StaticConfig -> H2Conn -> TlsConn r -> Bytes -> U32 -> U32 -> Bytes -> U32 -> [IO, MVar] (Bool, Bytes, TlsConn r)
+feed-h2-buffer st-cfg h2 conn rx-buf rx-off rx-len tx-buf tx-cap =
+  if ge-u32 rx-off rx-len then
+    (True, bytes-new 0, conn)
+  else do
+    fr <- h2-conn-feed h2 (bytes-data rx-buf) rx-off rx-len (bytes-data tx-buf) 0 tx-cap
+    let _ = hold-bytes rx-buf (hold-bytes tx-buf fr.fr-status)
+    let next-off = wrapping-add-u32 rx-off fr.fr-consumed
+    if eq-u32 fr.fr-status h2-feed-headers-ready then do
+        let hdrs-addr = h2-conn-decoded-hdrs-addr h2
+        let text-addr = h2-conn-decoded-text-addr h2
+        hcnt <- h2-conn-decoded-hdr-count h2
+        (method, path) <- extract-h2-headers hdrs-addr text-addr 0 hcnt "GET" "/"
+        resp <- handle-static-parts st-cfg method path
+        let body = resp-body resp
+        let status-u16 = nat-to-u16-clamped (resp-status resp)
+        let body-len-u32 = nat-to-u32-clamped (bytes-len body)
+        wr <- h2-conn-send-response h2 fr.fr-stream-id status-u16 (bytes-data body) body-len-u32 (bytes-data tx-buf) fr.fr-tx-pos tx-cap
+        let _ = hold-bytes body (hold-bytes tx-buf wr.wr-tx-pos)
+        case flush-tx-buf conn tx-buf wr.wr-tx-pos of
+          (False, conn2) -> (False, bytes-new 0, conn2)
+          (True, conn2) -> case drain-h2-data h2 conn2 tx-buf tx-cap of
+            (False, conn3) -> (False, bytes-new 0, conn3)
+            (True, conn3) ->
+              if eq-u32 fr.fr-consumed 0 then
+                (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), conn3)
+              else
+                feed-h2-buffer st-cfg h2 conn3 rx-buf next-off rx-len tx-buf tx-cap
+      else if eq-u32 fr.fr-status h2-feed-goaway || eq-u32 fr.fr-status h2-feed-error then
+        case flush-tx-buf conn tx-buf fr.fr-tx-pos of
+          (_, conn2) -> (False, bytes-new 0, conn2)
+      else
+        case flush-tx-buf conn tx-buf fr.fr-tx-pos of
+          (False, conn2) -> (False, bytes-new 0, conn2)
+          (True, conn2) -> case drain-h2-data h2 conn2 tx-buf tx-cap of
+            (False, conn3) -> (False, bytes-new 0, conn3)
+            (True, conn3) ->
+              if eq-u32 fr.fr-status h2-feed-need-more || eq-u32 fr.fr-consumed 0 then
+                (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), conn3)
+              else
+                feed-h2-buffer st-cfg h2 conn3 rx-buf next-off rx-len tx-buf tx-cap
+
+#[diverges]
+serve-h2-loop: forall r. StaticConfig -> H2Conn -> TlsConn r -> Bytes -> Bytes -> U32 -> [IO, MVar] (TlsConn r)
+serve-h2-loop st-cfg h2 conn rx-buf tx-buf tx-cap = case tls-read conn 16384 of
+  Err _ -> conn
+  Ok (chunk, conn2) ->
+    if bytes-len chunk == 0 then conn2
+    else
+      let combined = if bytes-len rx-buf == 0 then chunk else bytes-concat (Cons rx-buf (Cons chunk Nil)) in
+      let rx-len = nat-to-u32-clamped (bytes-len combined) in
+      case feed-h2-buffer st-cfg h2 conn2 combined 0 rx-len tx-buf tx-cap of
+        (False, _, conn3) -> conn3
+        (True, rem, conn3) -> serve-h2-loop st-cfg h2 conn3 rem tx-buf tx-cap
+
+serve-h2-conn: forall r. StaticConfig -> TlsConn r -> [IO, MVar] (TlsConn r)
+serve-h2-conn st-cfg conn = do
+  h2 <- h2-conn-new h2-role-server 128
+  let tx-cap-nat = 262144
+  let tx-cap = nat-to-u32-clamped tx-cap-nat
+  let tx-buf = bytes-new tx-cap-nat
+  pos <- h2-conn-write-initial-settings h2 (bytes-data tx-buf) 0 tx-cap
+  let _ = hold-bytes tx-buf pos
+  case flush-tx-buf conn tx-buf pos of
+    (False, conn2) -> do
+      h2-conn-destroy h2
+      conn2
+    (True, conn2) -> do
+      conn-end <- serve-h2-loop st-cfg h2 conn2 (bytes-new 0) tx-buf tx-cap
+      h2-conn-destroy h2
+      conn-end
+
+-- ---------------------------------------------------------------------------
+-- HTTP/1.1 over TLS fallback when ALPN negotiates `http/1.1` (or none).
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+serve-h1-tls-loop: forall r. StaticConfig -> TlsConn r -> Bytes -> [IO] (TlsConn r)
+serve-h1-tls-loop st-cfg conn buf =
+  if bytes-len buf > 0 then
+    case http-parse-request-limit 1048576 10485760 buf of
+      Ok (req, used) -> do
+        resp0 <- handle-static-parts st-cfg (req-method req) (req-path req)
+        let closing = req-close req
+        let resp1 = if closing then resp-with-header resp0 "Connection" "close" else resp0
+        let wire = http-render-response-for (req-method req) resp1
+        case tls-write conn wire of
+          Err _ -> conn
+          Ok (_, conn2) ->
+            if closing then conn2
+            else serve-h1-tls-loop st-cfg conn2 (slice-bytes buf used (bytes-len buf))
+      Err HttpProtoIncomplete -> pull-h1-tls-bytes st-cfg conn buf
+      Err _ -> conn
+  else pull-h1-tls-bytes st-cfg conn buf
+
+#[diverges]
+pull-h1-tls-bytes: forall r. StaticConfig -> TlsConn r -> Bytes -> [IO] (TlsConn r)
+pull-h1-tls-bytes st-cfg conn buf = case tls-read conn 8192 of
+  Err _ -> conn
+  Ok (chunk, conn2) ->
+    if bytes-len chunk == 0 then conn2
+    else
+      let combined = if bytes-len buf == 0 then chunk else bytes-concat (Cons buf (Cons chunk Nil)) in
+      serve-h1-tls-loop st-cfg conn2 combined
+
+-- ---------------------------------------------------------------------------
+-- TLS 1.3 accept loop with ALPN dispatch.
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+accept-tls-loop: Listener -> CryptoTlsConfig -> StaticConfig -> [IO, MVar] Result String Unit
+accept-tls-loop listener tls-cfg st-cfg = case net-accept listener of
+  Err _ -> Err "tls server: accept failed"
+  Ok sock -> case tls-server sock tls-cfg of
+    Err _ -> do
+      ignore (net-close sock)
+      accept-tls-loop listener tls-cfg st-cfg
+    Ok conn -> do
+      let alpn = tls-state-negotiated-protocol (tls-connection-state conn)
+      conn-end <- if alpn == "h2" then
+        serve-h2-conn st-cfg conn
+        else
+          serve-h1-tls-loop st-cfg conn (bytes-new 0)
+      ignore (tls-close conn-end)
+      accept-tls-loop listener tls-cfg st-cfg
+
+listen-and-serve-tls-alpn: HttpServerConfig -> CryptoTlsConfig -> String -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+listen-and-serve-tls-alpn _ tls-cfg host port st-cfg =
+  case net-listen host (nat-to-u64-clamped port) of
+    Err _ -> Err "tls server: failed to bind listener"
+    Ok listener -> do
+      res <- accept-tls-loop listener tls-cfg st-cfg
+      ignore (net-listener-close listener)
+      res
