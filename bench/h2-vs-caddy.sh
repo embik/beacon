@@ -77,6 +77,7 @@ cat <<EOF > "$BENCH_DIR/beacon.toml"
 host = "127.0.0.1"
 port = $BEACON_PORT
 workers = ${BEACON_WORKERS:-4}
+max_connections = ${BEACON_MAX_CONNS:-1024}
 
 [static]
 root = "$BENCH_DIR/www"
@@ -132,23 +133,23 @@ bench_server() {
   taskset -c "$SERVER_CPUS" "$@" >/dev/null 2>&1 &
   SERVER_PID=$!
   sleep 1
-  local r1 r4 r10 r100 rss
+  local r1 r64 r10 r100 rss
   r1="$(run_h2load "https://127.0.0.1:${port}/1k.json" 1 32 5000)"
-  r4="$(run_h2load "https://127.0.0.1:${port}/1k.json" 4 32 10000)"
-  r10="$(run_h2load "https://127.0.0.1:${port}/10k.html" 4 32 10000)"
-  r100="$(run_h2load "https://127.0.0.1:${port}/100k.js" 4 16 2000)"
+  r64="$(run_h2load "https://127.0.0.1:${port}/1k.json" 64 16 10000)"
+  r10="$(run_h2load "https://127.0.0.1:${port}/10k.html" 32 16 10000)"
+  r100="$(run_h2load "https://127.0.0.1:${port}/100k.js" 16 16 2000)"
   rss="$(sum_rss_kb "$SERVER_PID")"
   pkill -TERM -P "$SERVER_PID" 2>/dev/null || true
   kill "$SERVER_PID" 2>/dev/null || true
   wait "$SERVER_PID" 2>/dev/null || true
   SERVER_PID=""
-  printf "| %s | %s | %s | %s | %s | %s |\n" "$label" "$r1" "$r4" "$r10" "$r100" "$rss"
+  printf "| %s | %s | %s | %s | %s | %s |\n" "$label" "$r1" "$r64" "$r10" "$r100" "$rss"
 }
 
 echo
 echo "HTTP/2 + TLS 1.3 Static Benchmark (server CPUs: $SERVER_CPUS, client CPUs: $CLIENT_CPUS)"
 echo
-echo "| Server | 1k (c=1,m=32) | 1k (c=4,m=32) | 10k (c=4,m=32) | 100k (c=4,m=16) | Total Peak RSS |"
+echo "| Server | 1k (c=1,m=32) | 1k (c=64,m=16) | 10k (c=32,m=16) | 100k (c=16,m=16) | Total Peak RSS |"
 echo "| --- | --- | --- | --- | --- | --- |"
-bench_server "beacon (4w)" "$BEACON_PORT" "$BENCH_DIR/beacon" --config "$BENCH_DIR/beacon.toml"
+bench_server "beacon (4w, uring)" "$BEACON_PORT" "$BENCH_DIR/beacon" --config "$BENCH_DIR/beacon.toml"
 bench_server "caddy v${CADDY_VERSION}" "$CADDY_PORT" "$CADDY_BIN" run --config "$BENCH_DIR/Caddyfile" --adapter caddyfile

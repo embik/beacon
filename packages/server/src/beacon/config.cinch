@@ -22,6 +22,7 @@ data ServerConfig = {
   host: String,
   port: Nat,
   workers: Nat,
+  max-connections: Nat,
   max-header-bytes: Nat,
   max-body-bytes: Nat,
   keep-alive: Bool,
@@ -88,6 +89,7 @@ server-config-default = ServerConfig
   { host = "127.0.0.1"
   , port = 8080
   , workers = 4
+  , max-connections = 1024
   , max-header-bytes = 1048576
   , max-body-bytes = 10485760
   , keep-alive = True
@@ -182,6 +184,7 @@ parse-server-section tbl =
   bind-res (opt-string "server.host" "host" d.host tbl) (\host ->
   bind-res (opt-nat "server.port" "port" d.port tbl) (\port ->
   bind-res (opt-nat "server.workers" "workers" d.workers tbl) (\workers ->
+  bind-res (opt-nat "server.max_connections" "max_connections" d.max-connections tbl) (\max-conns ->
   bind-res (opt-nat "server.max_header_bytes" "max_header_bytes" d.max-header-bytes tbl) (\max-hdr ->
   bind-res (opt-nat "server.max_body_bytes" "max_body_bytes" d.max-body-bytes tbl) (\max-body ->
   bind-res (opt-bool "server.keep_alive" "keep_alive" d.keep-alive tbl) (\keep-alive ->
@@ -190,6 +193,8 @@ parse-server-section tbl =
       Err (ConfigInvalidField "server.port" "must be between 1 and 65535")
     else if workers == 0 then
       Err (ConfigInvalidField "server.workers" "must be at least 1")
+    else if max-conns == 0 then
+      Err (ConfigInvalidField "server.max_connections" "must be at least 1")
     else if string-byte-length host == 0 then
       Err (ConfigInvalidField "server.host" "must not be empty")
     else
@@ -197,11 +202,12 @@ parse-server-section tbl =
         { host = host
         , port = port
         , workers = workers
+        , max-connections = max-conns
         , max-header-bytes = max-hdr
         , max-body-bytes = max-body
         , keep-alive = keep-alive
         , max-requests-per-conn = max-reqs
-        }))))))))
+        })))))))))
 
 parse-static-section: List (String, TomlValue) -> Result ConfigError StaticConfig
 parse-static-section tbl =

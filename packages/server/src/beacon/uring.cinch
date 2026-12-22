@@ -1,0 +1,640 @@
+-- Non-blocking per-worker Linux `io_uring` event loop with `SO_REUSEPORT`,
+-- `Net.Tls.Fast` TLS 1.3 + ALPN (`h2`, `http/1.1`), and `Net.Http.V2.Conn`.
+
+import beacon/config (StaticConfig)
+import beacon/log
+import beacon/static (handle-static-parts)
+import crypto/tls (TlsConfig as CryptoTlsConfig, tls-state-negotiated-protocol)
+import data/bool
+import data/bytes
+import data/bytes/build (bytes-concat)
+import data/hash-map
+import data/list
+import data/machine
+import data/nat
+import data/option
+import data/result
+import data/string
+import effect/random (random-bytes)
+import engine/reactor/linux
+import engine/types (Fd, IoToken, Completion)
+import net/http/hpack/codec (HpackHeader, hpack-header-read-at)
+import net/http/types (hdr-method, hdr-path)
+import net/http/v2/conn
+import net/tls/fast
+import prim/atomic (raw-load-u8)
+import text/http
+
+export listen-and-serve-uring-tls
+
+foreign import ccall "fork" c-fork: [IO] I32
+
+-- ---------------------------------------------------------------------------
+-- Token tags and conversion helpers.
+-- ---------------------------------------------------------------------------
+
+tok-accept: U64
+tok-accept = 1
+
+tok-recv: U64
+tok-recv = 2
+
+tok-send: U64
+tok-send = 3
+
+tok-close: U64
+tok-close = 4
+
+make-token: U64 -> I32 -> IoToken
+make-token tag fd =
+  IoToken (bit-or-u64 (wrapping-shl-u64 tag 32) (u32-to-u64 (wrapping-i32-to-u32 fd)))
+
+token-tag: U64 -> U64
+token-tag raw = wrapping-shr-u64 raw 32
+
+token-fd: U64 -> I32
+token-fd raw = wrapping-u32-to-i32 (wrapping-u64-to-u32 raw)
+
+nat-to-u64-clamped: Nat -> U64
+nat-to-u64-clamped n = case checked-nat-to-i64 n of
+  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
+  None -> max-bound-u64
+
+nat-to-u32-clamped: Nat -> U32
+nat-to-u32-clamped n = wrapping-u64-to-u32 (nat-to-u64-clamped n)
+
+nat-to-u16-clamped: Nat -> U16
+nat-to-u16-clamped n = wrapping-u64-to-u16 (nat-to-u64-clamped n)
+
+u32-to-nat: U32 -> Nat
+u32-to-nat u =
+  let i = u32-to-i64 u in
+  if i < 0 then 0 else nat-from-i64 i
+
+i32-to-nat: I32 -> Nat
+i32-to-nat v =
+  let i = i32-to-i64 v in
+  if i < 0 then 0 else nat-from-i64 i
+
+slice-bytes: Bytes -> Nat -> Nat -> Bytes
+slice-bytes b start stop =
+  if start <= stop && stop <= bytes-len b then
+    let out = bytes-new (stop - start) in
+    let _ = bytes-copy-range out b 0 start (stop - start) in
+    out
+  else bytes-new 0
+
+#[inline(never)]
+hold-bytes: forall a. Bytes -> a -> a
+hold-bytes b res =
+  let _ = bytes-len b in
+  res
+
+copy-ptr-into-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
+copy-ptr-into-bytes addr dst i len =
+  if i >= len then ()
+  else do
+    b <- raw-load-u8 (wrapping-add-i64 addr (wrapping-u64-to-i64 (nat-to-u64-clamped i)))
+    let _ = if i < bytes-len dst then bytes-set-u8 dst i b else ()
+    copy-ptr-into-bytes addr dst (i + 1) len
+
+read-ptr-bytes: I64 -> Nat -> [MVar] Bytes
+read-ptr-bytes addr len =
+  if len == 0 then bytes-new 0
+  else do
+    let dst = bytes-new len
+    copy-ptr-into-bytes addr dst 0 len
+    dst
+
+read-ptr-string: I64 -> U32 -> U32 -> [MVar] String
+read-ptr-string base-addr off len =
+  let n = u32-to-nat len in
+  if n == 0 then ""
+  else do
+    bs <- read-ptr-bytes (wrapping-add-i64 base-addr (u32-to-i64 off)) n
+    case string-from-bytes bs of
+      Some s -> s
+      None -> ""
+
+-- ---------------------------------------------------------------------------
+-- TLS 1.3 record framing (decrypt + seal) over Net.Tls.Fast.
+-- ---------------------------------------------------------------------------
+
+-- Seal arbitrary plaintext into 16 KiB TLS 1.3 application_data records.
+#[diverges]
+seal-loop: TlsFastConn -> Bytes -> Nat -> Nat -> Bytes -> Nat -> [MVar] (Bytes, Nat)
+seal-loop fast plain src-off total out out-off =
+  if src-off >= total then (out, out-off)
+  else do
+    let rem = total - src-off
+    let chunk = if rem > 16384 then 16384 else rem
+    let rec-addr = wrapping-add-i64 (bytes-data out) (wrapping-u64-to-i64 (nat-to-u64-clamped out-off))
+    let src-addr = wrapping-add-i64 (bytes-data plain) (wrapping-u64-to-i64 (nat-to-u64-clamped src-off))
+    wlen <- tls-fast-conn-seal-from fast rec-addr src-addr (nat-to-u32-clamped chunk) 23
+    let _ = hold-bytes plain (hold-bytes out wlen)
+    if eq-u32 wlen 0 then (out, out-off)
+      else seal-loop fast plain (src-off + chunk) total out (out-off + u32-to-nat wlen)
+
+seal-tls-records: TlsFastConn -> Bytes -> [MVar] Bytes
+seal-tls-records fast plain =
+  let total = bytes-len plain in
+  if total == 0 then bytes-new 0
+  else do
+    let max-recs = (total / 16384) + 1
+    let out = bytes-new (total + max-recs * 32)
+    (filled, used) <- seal-loop fast plain 0 total out 0
+    slice-bytes filled 0 used
+
+-- Decrypt all complete TLS 1.3 records in `buf`.
+-- Returns (ok, peer-closed, decrypted-plaintext, remaining-partial-wire).
+#[diverges]
+decrypt-tls-loop: TlsFastConn -> Bytes -> Nat -> List Bytes -> [MVar] (Bool, Bool, List Bytes, Bytes)
+decrypt-tls-loop fast buf off acc =
+  let total = bytes-len buf in
+  if off + 5 > total then
+    (True, False, acc, slice-bytes buf off total)
+  else
+    let rtype = bytes-get-u8 buf off in
+    let len-hi = u8-to-nat (bytes-get-u8 buf (off + 3)) in
+    let len-lo = u8-to-nat (bytes-get-u8 buf (off + 4)) in
+    let rec-len = len-hi * 256 + len-lo in
+    let wire-len = 5 + rec-len in
+    if off + wire-len > total then
+      (True, False, acc, slice-bytes buf off total)
+    else if eq-u8 rtype 20 then
+      -- TLS 1.3 middlebox compatibility ChangeCipherSpec: skip.
+      decrypt-tls-loop fast buf (off + wire-len) acc
+    else if eq-u8 rtype 21 then
+      -- Plaintext alert: close cleanly.
+      (True, True, acc, bytes-new 0)
+    else if eq-u8 rtype 23 then do
+      let rec-buf = slice-bytes buf off (off + wire-len)
+      rec <- tls-fast-conn-open-in-place fast (bytes-data rec-buf) (nat-to-u32-clamped wire-len)
+      let _ = hold-bytes rec-buf rec.rec-ok
+      if eq-u8 rec.rec-ok 0 then
+        (False, True, acc, bytes-new 0)
+        else if eq-u8 rec.rec-inner-type 23 then do
+          plain <- read-ptr-bytes rec.rec-addr (u32-to-nat rec.rec-payload-len)
+          let _ = hold-bytes rec-buf (bytes-len plain)
+          decrypt-tls-loop fast buf (off + wire-len) (Cons plain acc)
+        else if eq-u8 rec.rec-inner-type 21 then
+          (True, True, acc, bytes-new 0)
+        else
+          decrypt-tls-loop fast buf (off + wire-len) acc
+    else
+      (False, True, acc, bytes-new 0)
+
+u8-to-nat: U8 -> Nat
+u8-to-nat b = u32-to-nat (u8-to-u32 b)
+
+reverse-list: forall a. List a -> List a -> List a
+reverse-list xs acc = case xs of
+  Nil -> acc
+  Cons x rest -> reverse-list rest (Cons x acc)
+
+decrypt-tls-records: TlsFastConn -> Bytes -> [MVar] (Bool, Bool, Bytes, Bytes)
+decrypt-tls-records fast buf = do
+  (ok, closed, rev-chunks, rem) <- decrypt-tls-loop fast buf 0 Nil
+  let plain = case rev-chunks of
+        Nil -> bytes-new 0
+        Cons single Nil -> single
+        _ -> bytes-concat (reverse-list rev-chunks Nil)
+  (ok, closed, plain, rem)
+
+-- ---------------------------------------------------------------------------
+-- HTTP/2 header extraction and plaintext frame step.
+-- ---------------------------------------------------------------------------
+
+extract-h2-headers: I64 -> I64 -> U32 -> U32 -> String -> String -> [MVar] (String, String)
+extract-h2-headers hdrs-addr text-addr i count cur-method cur-path =
+  if ge-u32 i count then (cur-method, cur-path)
+  else do
+    h <- hpack-header-read-at hdrs-addr i
+    let nxt = wrapping-add-u32 i 1
+    if eq-u8 h.hh-known hdr-method then do
+        m <- read-ptr-string text-addr h.hh-val-off h.hh-val-len
+        extract-h2-headers hdrs-addr text-addr nxt count m cur-path
+      else if eq-u8 h.hh-known hdr-path then do
+        p <- read-ptr-string text-addr h.hh-val-off h.hh-val-len
+        extract-h2-headers hdrs-addr text-addr nxt count cur-method p
+      else
+        extract-h2-headers hdrs-addr text-addr nxt count cur-method cur-path
+
+#[diverges]
+drain-h2-plain: H2Conn -> Bytes -> U32 -> U32 -> List Bytes -> [MVar] (List Bytes, U32)
+drain-h2-plain h2 tx-buf tx-pos tx-cap acc = do
+  let wm = wrapping-sub-u32 tx-cap 32768
+  if ge-u32 tx-pos wm then do
+      let chunk = slice-bytes tx-buf 0 (u32-to-nat tx-pos)
+      drain-h2-plain h2 tx-buf 0 tx-cap (Cons chunk acc)
+    else do
+      wr <- h2-conn-flush-data h2 16384 (bytes-data tx-buf) tx-pos tx-cap
+      let _ = hold-bytes tx-buf wr.wr-tx-pos
+      if eq-u32 wr.wr-tx-pos tx-pos then
+        (acc, tx-pos)
+        else
+          drain-h2-plain h2 tx-buf wr.wr-tx-pos tx-cap acc
+
+-- Feed H2 plaintext buffer and collect all outgoing plaintext H2 frames.
+#[diverges]
+step-h2-plain: StaticConfig -> H2Conn -> Bytes -> U32 -> U32 -> Bytes -> U32 -> U32 -> List Bytes -> [IO, MVar] (Bool, Bytes, Bytes)
+step-h2-plain st-cfg h2 rx-buf rx-off rx-len tx-buf tx-pos tx-cap out-acc =
+  if ge-u32 rx-off rx-len then do
+    (acc2, final-pos) <- drain-h2-plain h2 tx-buf tx-pos tx-cap out-acc
+    let acc3 = if gt-u32 final-pos 0 then Cons (slice-bytes tx-buf 0 (u32-to-nat final-pos)) acc2 else acc2
+    let out = case acc3 of
+          Nil -> bytes-new 0
+          Cons single Nil -> single
+          _ -> bytes-concat (reverse-list acc3 Nil)
+    (True, bytes-new 0, out)
+  else do
+    let feed-wm = wrapping-sub-u32 tx-cap 65536
+    if ge-u32 tx-pos feed-wm then do
+        let chunk = slice-bytes tx-buf 0 (u32-to-nat tx-pos)
+        step-h2-plain st-cfg h2 rx-buf rx-off rx-len tx-buf 0 tx-cap (Cons chunk out-acc)
+      else do
+        fr <- h2-conn-feed h2 (bytes-data rx-buf) rx-off rx-len (bytes-data tx-buf) tx-pos tx-cap
+        let _ = hold-bytes rx-buf (hold-bytes tx-buf fr.fr-status)
+        let next-off = wrapping-add-u32 rx-off fr.fr-consumed
+        if eq-u32 fr.fr-status h2-feed-headers-ready then do
+            hcnt <- h2-conn-decoded-hdr-count h2
+            (method, path) <- extract-h2-headers (h2-conn-decoded-hdrs-addr h2) (h2-conn-decoded-text-addr h2) 0 hcnt "GET" "/"
+            resp <- handle-static-parts st-cfg method path
+            let body = resp-body resp
+            let status-u16 = nat-to-u16-clamped (resp-status resp)
+            let body-len-u32 = nat-to-u32-clamped (bytes-len body)
+            let need = wrapping-add-u32 body-len-u32 256
+            let avail = saturating-sub-u32 tx-cap fr.fr-tx-pos
+            if gt-u32 fr.fr-tx-pos 0 && lt-u32 avail need then do
+                let chunk = slice-bytes tx-buf 0 (u32-to-nat fr.fr-tx-pos)
+                wr <- h2-conn-send-response h2 fr.fr-stream-id status-u16 (bytes-data body) body-len-u32 (bytes-data tx-buf) 0 tx-cap
+                let _ = hold-bytes body (hold-bytes tx-buf wr.wr-tx-pos)
+                if eq-u32 fr.fr-consumed 0 then do
+                    (acc2, final-pos) <- drain-h2-plain h2 tx-buf wr.wr-tx-pos tx-cap (Cons chunk out-acc)
+                    let acc3 = if gt-u32 final-pos 0 then Cons (slice-bytes tx-buf 0 (u32-to-nat final-pos)) acc2 else acc2
+                    (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), bytes-concat (reverse-list acc3 Nil))
+                  else
+                    step-h2-plain st-cfg h2 rx-buf next-off rx-len tx-buf wr.wr-tx-pos tx-cap (Cons chunk out-acc)
+              else do
+                wr <- h2-conn-send-response h2 fr.fr-stream-id status-u16 (bytes-data body) body-len-u32 (bytes-data tx-buf) fr.fr-tx-pos tx-cap
+                let _ = hold-bytes body (hold-bytes tx-buf wr.wr-tx-pos)
+                if eq-u32 fr.fr-consumed 0 then do
+                    (acc2, final-pos) <- drain-h2-plain h2 tx-buf wr.wr-tx-pos tx-cap out-acc
+                    let acc3 = if gt-u32 final-pos 0 then Cons (slice-bytes tx-buf 0 (u32-to-nat final-pos)) acc2 else acc2
+                    (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), bytes-concat (reverse-list acc3 Nil))
+                  else
+                    step-h2-plain st-cfg h2 rx-buf next-off rx-len tx-buf wr.wr-tx-pos tx-cap out-acc
+          else if eq-u32 fr.fr-status h2-feed-goaway || eq-u32 fr.fr-status h2-feed-error then do
+            let acc2 = if gt-u32 fr.fr-tx-pos 0 then Cons (slice-bytes tx-buf 0 (u32-to-nat fr.fr-tx-pos)) out-acc else out-acc
+            let out = case acc2 of
+                  Nil -> bytes-new 0
+                  Cons single Nil -> single
+                  _ -> bytes-concat (reverse-list acc2 Nil)
+            (False, bytes-new 0, out)
+          else if eq-u32 fr.fr-status h2-feed-need-more || eq-u32 fr.fr-consumed 0 then do
+            (acc2, final-pos) <- drain-h2-plain h2 tx-buf fr.fr-tx-pos tx-cap out-acc
+            let acc3 = if gt-u32 final-pos 0 then Cons (slice-bytes tx-buf 0 (u32-to-nat final-pos)) acc2 else acc2
+            let out = case acc3 of
+                  Nil -> bytes-new 0
+                  Cons single Nil -> single
+                  _ -> bytes-concat (reverse-list acc3 Nil)
+            (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), out)
+          else
+            step-h2-plain st-cfg h2 rx-buf next-off rx-len tx-buf fr.fr-tx-pos tx-cap out-acc
+
+-- Process HTTP/1.1 requests in plaintext buffer.
+#[diverges]
+step-h1-plain: StaticConfig -> Bytes -> List Bytes -> [IO] (Bool, Bytes, Bytes)
+step-h1-plain st-cfg buf out-acc =
+  if bytes-len buf == 0 then
+    let out = case out-acc of
+          Nil -> bytes-new 0
+          Cons single Nil -> single
+          _ -> bytes-concat (reverse-list out-acc Nil)
+    in (True, bytes-new 0, out)
+  else case http-parse-request-limit 1048576 10485760 buf of
+    Ok (req, used) -> do
+      resp0 <- handle-static-parts st-cfg (req-method req) (req-path req)
+      let closing = req-close req
+      let resp1 = if closing then resp-with-header resp0 "Connection" "close" else resp0
+      let wire = http-render-response-for (req-method req) resp1
+      if closing then
+        (False, bytes-new 0, bytes-concat (reverse-list (Cons wire out-acc) Nil))
+        else
+          step-h1-plain st-cfg (slice-bytes buf used (bytes-len buf)) (Cons wire out-acc)
+    Err HttpProtoIncomplete ->
+      let out = case out-acc of
+            Nil -> bytes-new 0
+            Cons single Nil -> single
+            _ -> bytes-concat (reverse-list out-acc Nil)
+      in (True, buf, out)
+    Err _ -> (False, bytes-new 0, bytes-new 0)
+
+-- ---------------------------------------------------------------------------
+-- Per-connection state stored in each worker's HashMap.
+-- ---------------------------------------------------------------------------
+
+data ConnPhase
+  | PhaseHandshake: TlsFastHandshake -> ConnPhase
+  | PhaseH2: TlsFastConn -> H2Conn -> Bytes -> ConnPhase
+  | PhaseH1: TlsFastConn -> Bytes -> ConnPhase
+
+data ConnSlot = {
+  slot-fd: Fd,
+  slot-phase: ConnPhase,
+  slot-rx-buf: Bytes,
+  slot-tls-in: Bytes,
+  slot-tx-active: Bytes,
+  slot-tx-off: Nat,
+  slot-tx-queue: Bytes,
+  slot-send-inflight: Bool,
+  slot-closing: Bool
+}
+
+destroy-phase: ConnPhase -> [IO, MVar] Unit
+destroy-phase ph = case ph of
+  PhaseHandshake _ -> ()
+  PhaseH2 fast h2 _ -> do
+    h2-conn-destroy h2
+    _ <- tls-fast-conn-destroy fast
+    ()
+  PhaseH1 fast _ -> do
+    _ <- tls-fast-conn-destroy fast
+    ()
+
+arm-recv: LinuxReactor -> ConnSlot -> [MVar] Unit
+arm-recv rx slot = do
+  let addr = wrapping-i64-to-u64 (bytes-data slot.slot-rx-buf)
+  let cap = nat-to-u32-clamped (bytes-len slot.slot-rx-buf)
+  let _ = hold-bytes slot.slot-rx-buf ()
+  _ <- linux-sqe-prep-recv rx slot.slot-fd addr cap 0 (make-token tok-recv slot.slot-fd.fd-raw)
+  ()
+
+enqueue-send: LinuxReactor -> ConnSlot -> Bytes -> [MVar] ConnSlot
+enqueue-send rx slot wire =
+  if bytes-len wire == 0 then slot
+  else if slot.slot-send-inflight then
+    let q = if bytes-len slot.slot-tx-queue == 0 then wire else bytes-concat (Cons slot.slot-tx-queue (Cons wire Nil)) in
+    ConnSlot { ..slot, slot-tx-queue = q }
+  else do
+    let addr = wrapping-i64-to-u64 (bytes-data wire)
+    let len = nat-to-u32-clamped (bytes-len wire)
+    let _ = hold-bytes wire ()
+    _ <- linux-sqe-prep-send rx slot.slot-fd addr len 0 (make-token tok-send slot.slot-fd.fd-raw)
+    ConnSlot { ..slot, slot-tx-active = wire, slot-tx-off = 0, slot-send-inflight = True }
+
+close-slot: LinuxReactor -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
+close-slot rx conns key slot = do
+  let fd = slot.slot-fd
+  let fd-raw = fd.fd-raw
+  destroy-phase slot.slot-phase
+  _ <- linux-sqe-prep-close rx fd (make-token tok-close fd-raw)
+  hash-map-delete-nat key conns
+
+-- ---------------------------------------------------------------------------
+-- CQE handlers: accept, recv, send, close.
+-- ---------------------------------------------------------------------------
+
+handle-accept: LinuxReactor -> CryptoTlsConfig -> Nat -> HashMap Nat ConnSlot -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-accept rx tls-cfg max-conns conns fd-raw =
+  if lt-i32 fd-raw 0 then conns
+  else if hash-map-size conns >= max-conns then do
+    _ <- linux-sqe-prep-close rx (Fd fd-raw) (make-token tok-close fd-raw)
+    conns
+  else do
+    ent <- random-bytes 64
+    case tls-fast-server-new tls-cfg ent of
+      Err _ -> do
+        _ <- linux-sqe-prep-close rx (Fd fd-raw) (make-token tok-close fd-raw)
+        conns
+      Ok hs -> do
+        let slot = ConnSlot
+              { slot-fd = Fd fd-raw
+              , slot-phase = PhaseHandshake hs
+              , slot-rx-buf = bytes-new 16384
+              , slot-tls-in = bytes-new 0
+              , slot-tx-active = bytes-new 0
+              , slot-tx-off = 0
+              , slot-tx-queue = bytes-new 0
+              , slot-send-inflight = False
+              , slot-closing = False
+              }
+        arm-recv rx slot
+        hash-map-insert-nat (i32-to-nat fd-raw) slot conns
+
+handle-recv-h2: LinuxReactor -> StaticConfig -> Bytes -> U32 -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> TlsFastConn -> H2Conn -> Bytes -> Bytes -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-recv-h2 rx st-cfg tx-scratch tx-cap conns key slot fast h2 h2-rx incoming = do
+  let tls-buf = if bytes-len slot.slot-tls-in == 0 then incoming else bytes-concat (Cons slot.slot-tls-in (Cons incoming Nil))
+  (ok, peer-closed, plain, tls-rem) <- decrypt-tls-records fast tls-buf
+  if not ok then
+    close-slot rx conns key slot
+    else if bytes-len plain == 0 then
+      if peer-closed then
+        close-slot rx conns key slot
+        else do
+          let s1 = ConnSlot { ..slot, slot-tls-in = tls-rem }
+          arm-recv rx s1
+          hash-map-insert-nat key s1 conns
+    else do
+      let rx-comb = if bytes-len h2-rx == 0 then plain else bytes-concat (Cons h2-rx (Cons plain Nil))
+      (keep-open, h2-rem, out-plain) <- step-h2-plain st-cfg h2 rx-comb 0 (nat-to-u32-clamped (bytes-len rx-comb)) tx-scratch 0 tx-cap Nil
+      out-wire <- seal-tls-records fast out-plain
+      let s1 = ConnSlot
+            { ..slot
+            , slot-phase = PhaseH2 fast h2 h2-rem
+            , slot-tls-in = tls-rem
+            , slot-closing = not keep-open || peer-closed
+            }
+      s2 <- enqueue-send rx s1 out-wire
+      if s2.slot-closing && not s2.slot-send-inflight then
+        close-slot rx conns key s2
+        else do
+          if not s2.slot-closing then arm-recv rx s2 else ()
+          hash-map-insert-nat key s2 conns
+
+handle-recv-h1: LinuxReactor -> StaticConfig -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> TlsFastConn -> Bytes -> Bytes -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-recv-h1 rx st-cfg conns key slot fast h1-rx incoming = do
+  let tls-buf = if bytes-len slot.slot-tls-in == 0 then incoming else bytes-concat (Cons slot.slot-tls-in (Cons incoming Nil))
+  (ok, peer-closed, plain, tls-rem) <- decrypt-tls-records fast tls-buf
+  if not ok then
+    close-slot rx conns key slot
+    else if bytes-len plain == 0 then
+      if peer-closed then
+        close-slot rx conns key slot
+        else do
+          let s1 = ConnSlot { ..slot, slot-tls-in = tls-rem }
+          arm-recv rx s1
+          hash-map-insert-nat key s1 conns
+    else do
+      let rx-comb = if bytes-len h1-rx == 0 then plain else bytes-concat (Cons h1-rx (Cons plain Nil))
+      (keep-open, h1-rem, out-plain) <- step-h1-plain st-cfg rx-comb Nil
+      out-wire <- seal-tls-records fast out-plain
+      let s1 = ConnSlot
+            { ..slot
+            , slot-phase = PhaseH1 fast h1-rem
+            , slot-tls-in = tls-rem
+            , slot-closing = not keep-open || peer-closed
+            }
+      s2 <- enqueue-send rx s1 out-wire
+      if s2.slot-closing && not s2.slot-send-inflight then
+        close-slot rx conns key s2
+        else do
+          if not s2.slot-closing then arm-recv rx s2 else ()
+          hash-map-insert-nat key s2 conns
+
+handle-recv: LinuxReactor -> StaticConfig -> Bytes -> U32 -> HashMap Nat ConnSlot -> I32 -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-recv rx st-cfg tx-scratch tx-cap conns fd-raw res =
+  let key = i32-to-nat fd-raw in
+  case hash-map-lookup-nat key conns of
+    None -> conns
+    Some slot ->
+      if le-i32 res 0 then
+        close-slot rx conns key slot
+      else do
+        let incoming = slice-bytes slot.slot-rx-buf 0 (i32-to-nat res)
+        case slot.slot-phase of
+          PhaseHandshake hs -> case tls-fast-server-feed hs incoming of
+            Err _ -> close-slot rx conns key slot
+            Ok (hs2, out-wire, app-data, _) -> do
+              s1 <- enqueue-send rx (ConnSlot { ..slot, slot-phase = PhaseHandshake hs2 }) out-wire
+              if tls-fast-server-handshake-complete hs2 then do
+                  let alpn = tls-state-negotiated-protocol (tls-fast-server-state hs2)
+                  fast <- tls-fast-server-handoff hs2
+                  if alpn == "h2" then do
+                      h2 <- h2-conn-new h2-role-server 128
+                      pos <- h2-conn-write-initial-settings h2 (bytes-data tx-scratch) 0 tx-cap
+                      let _ = hold-bytes tx-scratch pos
+                      let settings-plain = slice-bytes tx-scratch 0 (u32-to-nat pos)
+                      settings-wire <- seal-tls-records fast settings-plain
+                      s2 <- enqueue-send rx (ConnSlot { ..s1, slot-phase = PhaseH2 fast h2 (bytes-new 0) }) settings-wire
+                      if bytes-len app-data > 0 then do
+                          (keep-open, h2-rem, out-plain) <- step-h2-plain st-cfg h2 app-data 0 (nat-to-u32-clamped (bytes-len app-data)) tx-scratch 0 tx-cap Nil
+                          resp-wire <- seal-tls-records fast out-plain
+                          let s3 = ConnSlot { ..s2, slot-phase = PhaseH2 fast h2 h2-rem, slot-closing = not keep-open }
+                          s4 <- enqueue-send rx s3 resp-wire
+                          if not s4.slot-closing then arm-recv rx s4 else ()
+                          hash-map-insert-nat key s4 conns
+                        else do
+                          arm-recv rx s2
+                          hash-map-insert-nat key s2 conns
+                    else do
+                      let s2 = ConnSlot { ..s1, slot-phase = PhaseH1 fast (bytes-new 0) }
+                      if bytes-len app-data > 0 then do
+                          (keep-open, h1-rem, out-plain) <- step-h1-plain st-cfg app-data Nil
+                          resp-wire <- seal-tls-records fast out-plain
+                          let s3 = ConnSlot { ..s2, slot-phase = PhaseH1 fast h1-rem, slot-closing = not keep-open }
+                          s4 <- enqueue-send rx s3 resp-wire
+                          if not s4.slot-closing then arm-recv rx s4 else ()
+                          hash-map-insert-nat key s4 conns
+                        else do
+                          arm-recv rx s2
+                          hash-map-insert-nat key s2 conns
+                else do
+                  arm-recv rx s1
+                  hash-map-insert-nat key s1 conns
+          PhaseH2 fast h2 h2-rx ->
+            handle-recv-h2 rx st-cfg tx-scratch tx-cap conns key slot fast h2 h2-rx incoming
+          PhaseH1 fast h1-rx ->
+            handle-recv-h1 rx st-cfg conns key slot fast h1-rx incoming
+
+handle-send: LinuxReactor -> HashMap Nat ConnSlot -> I32 -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-send rx conns fd-raw res =
+  let key = i32-to-nat fd-raw in
+  case hash-map-lookup-nat key conns of
+    None -> conns
+    Some slot ->
+      if le-i32 res 0 then
+        close-slot rx conns key slot
+      else
+        let new-off = slot.slot-tx-off + i32-to-nat res in
+        let active-len = bytes-len slot.slot-tx-active in
+        if new-off < active-len then do
+          let rem = active-len - new-off
+          let addr = wrapping-i64-to-u64 (wrapping-add-i64 (bytes-data slot.slot-tx-active) (wrapping-u64-to-i64 (nat-to-u64-clamped new-off)))
+          let _ = hold-bytes slot.slot-tx-active ()
+          _ <- linux-sqe-prep-send rx slot.slot-fd addr (nat-to-u32-clamped rem) 0 (make-token tok-send fd-raw)
+          hash-map-insert-nat key (ConnSlot { ..slot, slot-tx-off = new-off }) conns
+        else if bytes-len slot.slot-tx-queue > 0 then do
+          let next-buf = slot.slot-tx-queue
+          let addr = wrapping-i64-to-u64 (bytes-data next-buf)
+          let len = nat-to-u32-clamped (bytes-len next-buf)
+          let _ = hold-bytes next-buf ()
+          _ <- linux-sqe-prep-send rx slot.slot-fd addr len 0 (make-token tok-send fd-raw)
+          hash-map-insert-nat key (ConnSlot { ..slot, slot-tx-active = next-buf, slot-tx-off = 0, slot-tx-queue = bytes-new 0, slot-send-inflight = True }) conns
+        else if slot.slot-closing then
+          close-slot rx conns key slot
+        else
+          hash-map-insert-nat key (ConnSlot { ..slot, slot-tx-active = bytes-new 0, slot-tx-off = 0, slot-send-inflight = False }) conns
+
+-- ---------------------------------------------------------------------------
+-- Worker event loop & multi-worker fork launcher.
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+process-cqes: LinuxReactor -> Fd -> CryptoTlsConfig -> StaticConfig -> Nat -> Bytes -> U32 -> Bytes -> I32 -> I32 -> HashMap Nat ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
+process-cqes rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf idx count conns =
+  if ge-i32 idx count then conns
+  else do
+    let cqe-addr = wrapping-add-i64 (bytes-data cqe-buf) (wrapping-u64-to-i64 (nat-to-u64-clamped (i32-to-nat idx * 16)))
+    cqe <- linux-read-cqe-slot cqe-addr
+    let _ = hold-bytes cqe-buf cqe.cqe-token
+    let tag = token-tag cqe.cqe-token
+    let fd-raw = token-fd cqe.cqe-token
+    next-conns <- if eq-u64 tag tok-accept then do
+        _ <- if eq-u32 (bit-and-u32 cqe.cqe-flags ioring-cqe-f-more) 0 then do
+            _ <- linux-sqe-prep-accept-multishot rx listen-fd 0 (make-token tok-accept listen-fd.fd-raw)
+            ()
+          else ()
+        handle-accept rx tls-cfg max-conns conns cqe.cqe-res
+      else if eq-u64 tag tok-recv then
+        handle-recv rx st-cfg tx-scratch tx-cap conns fd-raw cqe.cqe-res
+      else if eq-u64 tag tok-send then
+        handle-send rx conns fd-raw cqe.cqe-res
+      else
+        conns
+    process-cqes rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf (wrapping-add-i32 idx 1) count next-conns
+
+#[diverges]
+reactor-loop: LinuxReactor -> Fd -> CryptoTlsConfig -> StaticConfig -> Nat -> Bytes -> U32 -> Bytes -> HashMap Nat ConnSlot -> [IO, MVar] Result String Unit
+reactor-loop rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf conns = do
+  n <- linux-reactor-tick rx 1 (bytes-data cqe-buf) 64
+  let _ = hold-bytes cqe-buf n
+  if lt-i32 n 0 then
+    reactor-loop rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf conns
+    else do
+      next-conns <- process-cqes rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf 0 n conns
+      reactor-loop rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf next-conns
+
+run-uring-worker: CryptoTlsConfig -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+run-uring-worker tls-cfg port max-conns st-cfg =
+  case linux-tcp-listen-reuseport (nat-to-u16-clamped port) 512 of
+    Err _ -> Err "uring server: failed to bind SO_REUSEPORT listener"
+    Ok listen-fd -> case linux-reactor-new 2048 of
+      Err _ -> Err "uring server: failed to initialize io_uring"
+      Ok rx -> do
+        let tx-cap-nat = 524288
+        let tx-scratch = bytes-new tx-cap-nat
+        let tx-cap = nat-to-u32-clamped tx-cap-nat
+        let cqe-buf = bytes-new 1024
+        _ <- linux-sqe-prep-accept-multishot rx listen-fd 0 (make-token tok-accept listen-fd.fd-raw)
+        res <- reactor-loop rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf hash-map-empty
+        linux-reactor-destroy rx
+        res
+
+#[diverges]
+fork-uring-workers: Nat -> CryptoTlsConfig -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+fork-uring-workers remaining tls-cfg port per-worker-conns st-cfg =
+  if remaining <= 1 then
+    run-uring-worker tls-cfg port per-worker-conns st-cfg
+  else do
+    pid <- c-fork
+    if eq-i32 pid 0 then
+      run-uring-worker tls-cfg port per-worker-conns st-cfg
+      else
+        fork-uring-workers (saturating-sub remaining 1) tls-cfg port per-worker-conns st-cfg
+
+listen-and-serve-uring-tls: CryptoTlsConfig -> Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+listen-and-serve-uring-tls tls-cfg port workers max-conns st-cfg =
+  let per-worker = if workers == 0 then max-conns else (max-conns + workers - 1) / workers in
+  let capped = if per-worker == 0 then 1 else per-worker in
+  fork-uring-workers workers tls-cfg port capped st-cfg

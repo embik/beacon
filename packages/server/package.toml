@@ -9,6 +9,7 @@ modules = [
   { name = "beacon/static", path = "src/beacon/static.cinch" },
   { name = "beacon/tls", path = "src/beacon/tls.cinch" },
   { name = "beacon/h2", path = "src/beacon/h2.cinch" },
+  { name = "beacon/uring", path = "src/beacon/uring.cinch" },
   { name = "main", path = "src/main.cinch" },
 ]
 

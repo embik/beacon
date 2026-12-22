@@ -3,10 +3,10 @@
 import acme/client
 import acme/types
 import beacon/config
-import beacon/h2
 import beacon/log
 import beacon/static
 import beacon/tls
+import beacon/uring
 import data/bool
 import data/list
 import data/nat
@@ -73,7 +73,7 @@ run-server cfg =
                   (Cons " (h2, http/1.1; root: "
                   (Cons st.root
                   (Cons ")" Nil))))))))
-                res <- listen-and-serve-tls-alpn http-cfg tls-cfg srv.host srv.port srv.workers st
+                res <- listen-and-serve-uring-tls tls-cfg srv.port srv.workers srv.max-connections st
                 case res of
                   Ok _ -> 0
                   Err err -> do
