@@ -11,16 +11,28 @@ export content-type-for-path
 default-content-type: String
 default-content-type = "application/octet-stream"
 
+font-mime-for-ext: String -> Option String
+font-mime-for-ext ext =
+  if ext == ".woff2" || ext == ".WOFF2" then Some "font/woff2"
+  else if ext == ".woff" || ext == ".WOFF" then Some "font/woff"
+  else if ext == ".ttf" || ext == ".TTF" then Some "font/ttf"
+  else if ext == ".otf" || ext == ".OTF" then Some "font/otf"
+  else if ext == ".eot" || ext == ".EOT" then Some "application/vnd.ms-fontobject"
+  else None
+
 content-type-for-path: String -> String
 content-type-for-path file-path =
   let ext = path-extname (path-from-string file-path) in
   if string-byte-length ext == 0 then
     default-content-type
   else
-    let resolved = mime-registry-type (string-to-bytes ext) mime-registry-default in
-    if bytes-len resolved == 0 then
-      default-content-type
-    else
-      case string-from-bytes resolved of
-        Some ct -> ct
-        None -> default-content-type
+    case font-mime-for-ext ext of
+      Some ct -> ct
+      None ->
+        let resolved = mime-registry-type (string-to-bytes ext) mime-registry-default in
+        if bytes-len resolved == 0 then
+          default-content-type
+        else
+          case string-from-bytes resolved of
+            Some ct -> ct
+            None -> default-content-type

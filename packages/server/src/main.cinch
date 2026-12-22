@@ -88,11 +88,11 @@ run-server cfg =
               (Cons " (root: "
               (Cons st.root
               (Cons ")" Nil))))))))
-            res <- http-listen-and-serve-with http-cfg srv.host srv.port 0 (static-handler st)
+            res <- listen-and-serve-uring-plain srv.port srv.workers srv.max-connections st
             case res of
               Ok _ -> 0
               Err err -> do
-                log-error (http-server-error-message err)
+                log-error err
                 1
 
 main: [IO, MVar] Int

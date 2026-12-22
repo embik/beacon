@@ -25,7 +25,7 @@ import net/tls/fast
 import prim/atomic (raw-load-u8)
 import text/http
 
-export listen-and-serve-uring-tls
+export listen-and-serve-uring-tls, listen-and-serve-uring-plain
 
 foreign import ccall "fork" c-fork: [IO] I32
 
@@ -335,6 +335,7 @@ step-h1-plain st-cfg buf out-acc =
 -- ---------------------------------------------------------------------------
 
 data ConnPhase
+  | PhasePlain: Bytes -> ConnPhase
   | PhaseHandshake: TlsFastHandshake -> ConnPhase
   | PhaseH2: TlsFastConn -> H2Conn -> Bytes -> ConnPhase
   | PhaseH1: TlsFastConn -> Bytes -> ConnPhase
@@ -353,6 +354,7 @@ data ConnSlot = {
 
 destroy-phase: ConnPhase -> [IO, MVar] Unit
 destroy-phase ph = case ph of
+  PhasePlain _ -> ()
   PhaseHandshake _ -> ()
   PhaseH2 fast h2 _ -> do
     h2-conn-destroy h2
@@ -395,32 +397,40 @@ close-slot rx conns key slot = do
 -- CQE handlers: accept, recv, send, close.
 -- ---------------------------------------------------------------------------
 
-handle-accept: LinuxReactor -> CryptoTlsConfig -> Nat -> HashMap Nat ConnSlot -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
-handle-accept rx tls-cfg max-conns conns fd-raw =
+make-slot: Fd -> ConnPhase -> ConnSlot
+make-slot fd ph = ConnSlot
+  { slot-fd = fd
+  , slot-phase = ph
+  , slot-rx-buf = bytes-new 16384
+  , slot-tls-in = bytes-new 0
+  , slot-tx-active = bytes-new 0
+  , slot-tx-off = 0
+  , slot-tx-queue = bytes-new 0
+  , slot-send-inflight = False
+  , slot-closing = False
+  }
+
+handle-accept: LinuxReactor -> Option CryptoTlsConfig -> Nat -> HashMap Nat ConnSlot -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-accept rx tls-opt max-conns conns fd-raw =
   if lt-i32 fd-raw 0 then conns
   else if hash-map-size conns >= max-conns then do
     _ <- linux-sqe-prep-close rx (Fd fd-raw) (make-token tok-close fd-raw)
     conns
-  else do
-    ent <- random-bytes 64
-    case tls-fast-server-new tls-cfg ent of
-      Err _ -> do
-        _ <- linux-sqe-prep-close rx (Fd fd-raw) (make-token tok-close fd-raw)
-        conns
-      Ok hs -> do
-        let slot = ConnSlot
-              { slot-fd = Fd fd-raw
-              , slot-phase = PhaseHandshake hs
-              , slot-rx-buf = bytes-new 16384
-              , slot-tls-in = bytes-new 0
-              , slot-tx-active = bytes-new 0
-              , slot-tx-off = 0
-              , slot-tx-queue = bytes-new 0
-              , slot-send-inflight = False
-              , slot-closing = False
-              }
-        arm-recv rx slot
-        hash-map-insert-nat (i32-to-nat fd-raw) slot conns
+  else case tls-opt of
+    None -> do
+      let slot = make-slot (Fd fd-raw) (PhasePlain (bytes-new 0))
+      arm-recv rx slot
+      hash-map-insert-nat (i32-to-nat fd-raw) slot conns
+    Some tls-cfg -> do
+      ent <- random-bytes 64
+      case tls-fast-server-new tls-cfg ent of
+        Err _ -> do
+          _ <- linux-sqe-prep-close rx (Fd fd-raw) (make-token tok-close fd-raw)
+          conns
+        Ok hs -> do
+          let slot = make-slot (Fd fd-raw) (PhaseHandshake hs)
+          arm-recv rx slot
+          hash-map-insert-nat (i32-to-nat fd-raw) slot conns
 
 handle-recv-h2: LinuxReactor -> StaticConfig -> Bytes -> U32 -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> TlsFastConn -> H2Conn -> Bytes -> Bytes -> [IO, MVar] (HashMap Nat ConnSlot)
 handle-recv-h2 rx st-cfg tx-scratch tx-cap conns key slot fast h2 h2-rx incoming = do
@@ -493,6 +503,16 @@ handle-recv rx st-cfg tx-scratch tx-cap conns fd-raw res =
       else do
         let incoming = slice-bytes slot.slot-rx-buf 0 (i32-to-nat res)
         case slot.slot-phase of
+          PhasePlain h1-rx -> do
+            let rx-comb = if bytes-len h1-rx == 0 then incoming else bytes-concat (Cons h1-rx (Cons incoming Nil))
+            (keep-open, h1-rem, out-wire) <- step-h1-plain st-cfg rx-comb Nil
+            let s1 = ConnSlot { ..slot, slot-phase = PhasePlain h1-rem, slot-closing = not keep-open }
+            s2 <- enqueue-send rx s1 out-wire
+            if s2.slot-closing && not s2.slot-send-inflight then
+              close-slot rx conns key s2
+              else do
+                if not s2.slot-closing then arm-recv rx s2 else ()
+                hash-map-insert-nat key s2 conns
           PhaseHandshake hs -> case tls-fast-server-feed hs incoming of
             Err _ -> close-slot rx conns key slot
             Ok (hs2, out-wire, app-data, _) -> do
@@ -571,8 +591,8 @@ handle-send rx conns fd-raw res =
 -- ---------------------------------------------------------------------------
 
 #[diverges]
-process-cqes: LinuxReactor -> Fd -> CryptoTlsConfig -> StaticConfig -> Nat -> Bytes -> U32 -> Bytes -> I32 -> I32 -> HashMap Nat ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
-process-cqes rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf idx count conns =
+process-cqes: LinuxReactor -> Fd -> Option CryptoTlsConfig -> StaticConfig -> Nat -> Bytes -> U32 -> Bytes -> I32 -> I32 -> HashMap Nat ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
+process-cqes rx listen-fd tls-opt st-cfg max-conns tx-scratch tx-cap cqe-buf idx count conns =
   if ge-i32 idx count then conns
   else do
     let cqe-addr = wrapping-add-i64 (bytes-data cqe-buf) (wrapping-u64-to-i64 (nat-to-u64-clamped (i32-to-nat idx * 16)))
@@ -585,28 +605,28 @@ process-cqes rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf idx
             _ <- linux-sqe-prep-accept-multishot rx listen-fd 0 (make-token tok-accept listen-fd.fd-raw)
             ()
           else ()
-        handle-accept rx tls-cfg max-conns conns cqe.cqe-res
+        handle-accept rx tls-opt max-conns conns cqe.cqe-res
       else if eq-u64 tag tok-recv then
         handle-recv rx st-cfg tx-scratch tx-cap conns fd-raw cqe.cqe-res
       else if eq-u64 tag tok-send then
         handle-send rx conns fd-raw cqe.cqe-res
       else
         conns
-    process-cqes rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf (wrapping-add-i32 idx 1) count next-conns
+    process-cqes rx listen-fd tls-opt st-cfg max-conns tx-scratch tx-cap cqe-buf (wrapping-add-i32 idx 1) count next-conns
 
 #[diverges]
-reactor-loop: LinuxReactor -> Fd -> CryptoTlsConfig -> StaticConfig -> Nat -> Bytes -> U32 -> Bytes -> HashMap Nat ConnSlot -> [IO, MVar] Result String Unit
-reactor-loop rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf conns = do
+reactor-loop: LinuxReactor -> Fd -> Option CryptoTlsConfig -> StaticConfig -> Nat -> Bytes -> U32 -> Bytes -> HashMap Nat ConnSlot -> [IO, MVar] Result String Unit
+reactor-loop rx listen-fd tls-opt st-cfg max-conns tx-scratch tx-cap cqe-buf conns = do
   n <- linux-reactor-tick rx 1 (bytes-data cqe-buf) 64
   let _ = hold-bytes cqe-buf n
   if lt-i32 n 0 then
-    reactor-loop rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf conns
+    reactor-loop rx listen-fd tls-opt st-cfg max-conns tx-scratch tx-cap cqe-buf conns
     else do
-      next-conns <- process-cqes rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf 0 n conns
-      reactor-loop rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf next-conns
+      next-conns <- process-cqes rx listen-fd tls-opt st-cfg max-conns tx-scratch tx-cap cqe-buf 0 n conns
+      reactor-loop rx listen-fd tls-opt st-cfg max-conns tx-scratch tx-cap cqe-buf next-conns
 
-run-uring-worker: CryptoTlsConfig -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-run-uring-worker tls-cfg port max-conns st-cfg =
+run-uring-worker: Option CryptoTlsConfig -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+run-uring-worker tls-opt port max-conns st-cfg =
   case linux-tcp-listen-reuseport (nat-to-u16-clamped port) 512 of
     Err _ -> Err "uring server: failed to bind SO_REUSEPORT listener"
     Ok listen-fd -> case linux-reactor-new 2048 of
@@ -617,24 +637,32 @@ run-uring-worker tls-cfg port max-conns st-cfg =
         let tx-cap = nat-to-u32-clamped tx-cap-nat
         let cqe-buf = bytes-new 1024
         _ <- linux-sqe-prep-accept-multishot rx listen-fd 0 (make-token tok-accept listen-fd.fd-raw)
-        res <- reactor-loop rx listen-fd tls-cfg st-cfg max-conns tx-scratch tx-cap cqe-buf hash-map-empty
+        res <- reactor-loop rx listen-fd tls-opt st-cfg max-conns tx-scratch tx-cap cqe-buf hash-map-empty
         linux-reactor-destroy rx
         res
 
 #[diverges]
-fork-uring-workers: Nat -> CryptoTlsConfig -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-fork-uring-workers remaining tls-cfg port per-worker-conns st-cfg =
+fork-uring-workers: Nat -> Option CryptoTlsConfig -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+fork-uring-workers remaining tls-opt port per-worker-conns st-cfg =
   if remaining <= 1 then
-    run-uring-worker tls-cfg port per-worker-conns st-cfg
+    run-uring-worker tls-opt port per-worker-conns st-cfg
   else do
     pid <- c-fork
     if eq-i32 pid 0 then
-      run-uring-worker tls-cfg port per-worker-conns st-cfg
+      run-uring-worker tls-opt port per-worker-conns st-cfg
       else
-        fork-uring-workers (saturating-sub remaining 1) tls-cfg port per-worker-conns st-cfg
+        fork-uring-workers (saturating-sub remaining 1) tls-opt port per-worker-conns st-cfg
+
+listen-and-serve-uring: Option CryptoTlsConfig -> Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+listen-and-serve-uring tls-opt port workers max-conns st-cfg =
+  let per-worker = if workers == 0 then max-conns else (max-conns + workers - 1) / workers in
+  let capped = if per-worker == 0 then 1 else per-worker in
+  fork-uring-workers workers tls-opt port capped st-cfg
 
 listen-and-serve-uring-tls: CryptoTlsConfig -> Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
 listen-and-serve-uring-tls tls-cfg port workers max-conns st-cfg =
-  let per-worker = if workers == 0 then max-conns else (max-conns + workers - 1) / workers in
-  let capped = if per-worker == 0 then 1 else per-worker in
-  fork-uring-workers workers tls-cfg port capped st-cfg
+  listen-and-serve-uring (Some tls-cfg) port workers max-conns st-cfg
+
+listen-and-serve-uring-plain: Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+listen-and-serve-uring-plain port workers max-conns st-cfg =
+  listen-and-serve-uring None port workers max-conns st-cfg
