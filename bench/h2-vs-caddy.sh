@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Repeatable HTTP/2 + TLS 1.3 static file benchmark: beacon vs Caddy.
+# Requires: cinch-seed (or CINCH_BIN), h2load, openssl, python3, taskset, curl.
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BENCH_DIR="${BENCH_DIR:-/var/tmp/beacon-bench}"
+CADDY_VERSION="${CADDY_VERSION:-2.11.9}"
+CADDY_BIN="${CADDY_BIN:-$BENCH_DIR/bin/caddy-$CADDY_VERSION}"
+CINCH_BIN="${CINCH_BIN:-cinch-seed}"
+CINCH_BASE="${CINCH_BASE:-/usr/share/cinch/stdlib}"
+SERVER_CPUS="${SERVER_CPUS:-0,1}"
+CLIENT_CPUS="${CLIENT_CPUS:-4-15}"
+BEACON_PORT="${BEACON_PORT:-19443}"
+CADDY_PORT="${CADDY_PORT:-19444}"
+
+mkdir -p "$BENCH_DIR/bin" "$BENCH_DIR/www" "$BENCH_DIR/tls"
+
+SERVER_PID=""
+cleanup() {
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+for cmd in "$CINCH_BIN" h2load openssl python3 taskset curl; do
+  command -v "$cmd" >/dev/null 2>&1 || { echo "missing required tool: $cmd" >&2; exit 1; }
+done
+
+# 1. Fetch pinned static Caddy release once into $BENCH_DIR/bin.
+if [[ ! -x "$CADDY_BIN" ]]; then
+  echo "Downloading Caddy v${CADDY_VERSION}..." >&2
+  curl -sSL \
+    "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz" \
+    -o "$BENCH_DIR/caddy.tar.gz"
+  tar -xzf "$BENCH_DIR/caddy.tar.gz" -C "$BENCH_DIR/bin" caddy
+  mv "$BENCH_DIR/bin/caddy" "$CADDY_BIN"
+  chmod +x "$CADDY_BIN"
+  rm -f "$BENCH_DIR/caddy.tar.gz"
+fi
+
+# 2. Generate deterministic static assets and ECDSA P-256 test certificate.
+python3 - <<PY
+open("$BENCH_DIR/www/1k.json", "wb").write(b'{"msg":"' + b'a'*1000 + b'"}')
+open("$BENCH_DIR/www/10k.html", "wb").write(b'<html><body>' + b'x'*10214 + b'</body></html>')
+open("$BENCH_DIR/www/100k.js", "wb").write(b'// ' + b'y'*102397)
+PY
+
+if [[ ! -f "$BENCH_DIR/tls/cert.pem" || ! -f "$BENCH_DIR/tls/key.pem" ]]; then
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 \
+    -keyout "$BENCH_DIR/tls/key.pem" -out "$BENCH_DIR/tls/cert.pem" \
+    -days 1 -nodes -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null
+fi
+
+# 3. Build beacon with optimizations enabled.
+# Prefer newest installed LLVM (e.g. LLVM 23 matching dev-lang/cinch's LLVM_SLOT).
+for llvm_dir in /usr/lib/llvm/22/bin /usr/lib/llvm/23/bin; do
+  [[ -d "$llvm_dir" ]] && export PATH="$llvm_dir:$PATH"
+done
+export CINCH_BASE
+export CINCH_SHARED_CACHE="${CINCH_SHARED_CACHE:-$BENCH_DIR/cinch-cache}"
+export CINCH_BASE_ARTIFACT="${CINCH_BASE_ARTIFACT:-0}"
+export CINCH_BASE_CACHE="${CINCH_BASE_CACHE:-0}"
+export TMPDIR="${TMPDIR:-$BENCH_DIR/tmp}"
+mkdir -p "$CINCH_SHARED_CACHE" "$TMPDIR"
+
+echo "Building beacon (--opt-level 2)..." >&2
+(cd "$REPO_ROOT" && "$CINCH_BIN" build --opt-level 2 packages/server/src/main.cinch -o "$BENCH_DIR/beacon")
+
+cat <<EOF > "$BENCH_DIR/beacon.toml"
+[server]
+host = "127.0.0.1"
+port = $BEACON_PORT
+
+[static]
+root = "$BENCH_DIR/www"
+index = "10k.html"
+
+[tls]
+enabled = true
+cert = "$BENCH_DIR/tls/cert.pem"
+key = "$BENCH_DIR/tls/key.pem"
+EOF
+
+cat <<EOF > "$BENCH_DIR/Caddyfile"
+{
+	admin off
+	auto_https disable_redirects
+}
+
+https://127.0.0.1:$CADDY_PORT {
+	tls $BENCH_DIR/tls/cert.pem $BENCH_DIR/tls/key.pem
+	root * $BENCH_DIR/www
+	file_server
+}
+EOF
+
+run_h2load() {
+  local url="$1" conns="$2" streams="$3" reqs="$4"
+  # Brief warmup
+  taskset -c "$CLIENT_CPUS" h2load -n 200 -c "$conns" -m "$streams" -t 1 "$url" >/dev/null 2>&1 || true
+  local out
+  out="$(taskset -c "$CLIENT_CPUS" h2load -n "$reqs" -c "$conns" -m "$streams" -t 1 "$url" 2>&1)"
+  local rps bw failed
+  rps="$(awk '/finished in/{gsub(/,/,""); print $4}' <<<"$out")"
+  bw="$(awk '/finished in/{print $6}' <<<"$out")"
+  failed="$(awk '/requests:/{print $10}' <<<"$out")"
+  printf "%s req/s (%s, failed=%s)" "${rps:-err}" "${bw:-?}" "${failed:-?}"
+}
+
+bench_server() {
+  local label="$1" port="$2"
+  shift 2
+  taskset -c "$SERVER_CPUS" "$@" >/dev/null 2>&1 &
+  SERVER_PID=$!
+  sleep 1
+  local r1 r10 r100 rss
+  r1="$(run_h2load "https://127.0.0.1:${port}/1k.json" 1 32 5000)"
+  r10="$(run_h2load "https://127.0.0.1:${port}/10k.html" 1 32 5000)"
+  r100="$(run_h2load "https://127.0.0.1:${port}/100k.js" 1 16 1000)"
+  rss="$(awk '/VmHWM/{print $2" "$3}' "/proc/$SERVER_PID/status" 2>/dev/null || echo "n/a")"
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=""
+  printf "| %s | %s | %s | %s | %s |\n" "$label" "$r1" "$r10" "$r100" "$rss"
+}
+
+echo
+echo "HTTP/2 + TLS 1.3 Static Benchmark (server CPUs: $SERVER_CPUS, client CPUs: $CLIENT_CPUS)"
+echo
+echo "| Server | 1k.json (c=1,m=32,n=5000) | 10k.html (c=1,m=32,n=5000) | 100k.js (c=1,m=16,n=1000) | Peak RSS |"
+echo "| --- | --- | --- | --- | --- |"
+bench_server "beacon" "$BEACON_PORT" "$BENCH_DIR/beacon" --config "$BENCH_DIR/beacon.toml"
+bench_server "caddy v${CADDY_VERSION}" "$CADDY_PORT" "$CADDY_BIN" run --config "$BENCH_DIR/Caddyfile" --adapter caddyfile
