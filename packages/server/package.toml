@@ -1,0 +1,16 @@
+schema = 2
+name = "beacon/server"
+version = "0.1.0"
+
+modules = [
+  { name = "beacon/log", path = "src/beacon/log.cinch" },
+  { name = "beacon/config", path = "src/beacon/config.cinch" },
+  { name = "beacon/mime", path = "src/beacon/mime.cinch" },
+  { name = "beacon/static", path = "src/beacon/static.cinch" },
+  { name = "main", path = "src/main.cinch" },
+]
+
+[[dependencies]]
+name = "beacon/acme"
+source = "path"
+path = "../acme"

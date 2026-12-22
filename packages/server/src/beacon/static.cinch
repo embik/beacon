@@ -1,0 +1,100 @@
+-- Static file HTTP handler with lexical path confinement.
+
+import beacon/config
+import beacon/log
+import beacon/mime
+import data/bool
+import data/bytes
+import data/nat
+import data/option
+import data/path
+import data/result
+import data/string
+import effect/fs
+import effect/http/server
+import text/http
+
+export static-handler
+
+-- Reject unsafe request paths before joining with the configured static root.
+has-unsafe-bytes: Bytes -> Nat -> Bool
+has-unsafe-bytes bs i =
+  if i >= bytes-len bs then
+    False
+  else
+    let b = bytes-get-u8 bs i in
+    if b == 0 || b == 92 then
+      True
+    else
+      has-unsafe-bytes bs (i + 1)
+
+strip-leading-slash: String -> String
+strip-leading-slash s =
+  if string-has-prefix s "/" then
+    string-slice s 1 (string-byte-length s)
+  else
+    s
+
+resolve-safe-path: StaticConfig -> String -> Option Path
+resolve-safe-path cfg raw-path =
+  let bs = string-to-bytes raw-path in
+  if has-unsafe-bytes bs 0 then
+    None
+  else if string-has-substring raw-path ".." then
+    None
+  else
+    let cleaned = http-clean-path raw-path in
+    let rel = strip-leading-slash cleaned in
+    let root-path = path-from-string cfg.root in
+    if string-byte-length rel == 0 then
+      Some (path-join root-path (path-from-string cfg.index))
+    else
+      Some (path-join root-path (path-from-string rel))
+
+serve-file: Path -> Bool -> [IO] HttpWireResponse
+serve-file target head-only = do
+  read-res <- fs-read target
+  case read-res of
+    Err NotFound -> http-response-error status-not-found "404 not found"
+    Err PermissionDenied -> http-response-error status-forbidden "403 forbidden"
+    Err _ -> http-response-error status-internal-server-error "500 internal server error"
+    Ok body ->
+      let ct = content-type-for-path (path-to-string target) in
+      let payload = if head-only then bytes-new 0 else body in
+      let r0 = http-response-bytes status-ok ct payload in
+      resp-with-header r0 "X-Content-Type-Options" "nosniff"
+
+handle-resolved: StaticConfig -> Path -> Bool -> [IO] HttpWireResponse
+handle-resolved cfg target head-only = do
+  meta-res <- fs-metadata target
+  case meta-res of
+    Err NotFound -> http-response-error status-not-found "404 not found"
+    Err PermissionDenied -> http-response-error status-forbidden "403 forbidden"
+    Err _ -> http-response-error status-internal-server-error "500 internal server error"
+    Ok file-meta -> case file-meta-kind file-meta of
+      FileIsFile -> serve-file target head-only
+      FileIsDirectory ->
+        if string-byte-length cfg.index == 0 then
+          http-response-error status-forbidden "403 forbidden"
+        else
+          serve-file (path-join target (path-from-string cfg.index)) head-only
+      FileIsOther -> http-response-error status-forbidden "403 forbidden"
+
+handle-static-request: StaticConfig -> HttpWireRequest -> [IO] HttpWireResponse
+handle-static-request cfg req =
+  let method = req-method req in
+  let path = req-path req in
+  if method == method-get || method == method-head then
+    let head-only = method == method-head in
+    case resolve-safe-path cfg path of
+      None -> http-response-error status-bad-request "400 bad request"
+      Some target -> do
+        resp <- handle-resolved cfg target head-only
+        log-info (string-concat-all (Cons method (Cons " " (Cons path (Cons " -> " (Cons (string-from-nat (resp-status resp)) Nil))))))
+        resp
+  else
+    let r = http-response-error status-method-not-allowed "405 method not allowed" in
+    resp-with-header r "Allow" "GET, HEAD"
+
+static-handler: StaticConfig -> HttpHandler
+static-handler cfg = http-handler-func (\req -> handle-static-request cfg req)

@@ -1,0 +1,27 @@
+-- ACME (RFC 8555) client stub.
+-- Milestone 2 will implement directory discovery, JWS account registration,
+-- HTTP-01 / TLS-ALPN-01 challenge fulfillment, CSR generation, and certificate caching.
+
+import acme/types
+import data/bool
+import data/list
+import data/result
+import data/string
+
+export acme-validate-config, acme-ensure-certificate
+
+acme-validate-config: AcmeConfig -> Result AcmeError Unit
+acme-validate-config cfg =
+  if cfg.enabled then
+    if string-byte-length cfg.directory-url == 0 then
+      Err (AcmeInvalidConfig "acme.directory_url must not be empty")
+    else
+      case cfg.domains of
+        Nil -> Err (AcmeInvalidConfig "acme.domains must contain at least one domain")
+        Cons _ _ -> Ok ()
+  else
+    Ok ()
+
+acme-ensure-certificate: AcmeConfig -> [IO] Result AcmeError CertBundle
+acme-ensure-certificate _ =
+  Err (AcmeNotImplemented "ACME certificate issuance is planned for Milestone 2")

@@ -1,0 +1,7 @@
+-- Public facade for the `beacon/acme` package.
+
+import acme/types
+import acme/client
+
+export module acme/types
+export module acme/client

@@ -1,0 +1,96 @@
+-- Beacon static file HTTP server entry point.
+
+import acme/client
+import acme/types
+import beacon/config
+import beacon/log
+import beacon/static
+import data/bool
+import data/list
+import data/nat
+import data/result
+import data/string
+import effect/http/server
+import effect/process
+
+data CliAction
+  | CliShowHelp: CliAction
+  | CliRun: String -> CliAction
+  | CliError: String -> CliAction
+
+parse-args: List String -> CliAction
+parse-args args = case args of
+  Nil -> CliRun "beacon.toml"
+  Cons arg rest ->
+    if arg == "-h" || arg == "--help" then
+      CliShowHelp
+    else if arg == "-c" || arg == "--config" then
+      case rest of
+        Nil -> CliError "missing path after --config"
+        Cons path Nil -> CliRun path
+        Cons _ _ -> CliError "unexpected extra arguments after --config <path>"
+    else
+      CliError (string-concat "unknown argument: " arg)
+
+usage-text: String
+usage-text = "usage: beacon [--config <path>] [--help]"
+
+build-http-config: ServerConfig -> HttpServerConfig
+build-http-config srv =
+  let c0 = http-server-config-default in
+  let c1 = http-server-config-with-limits srv.max-header-bytes srv.max-body-bytes c0 in
+  let c2 = http-server-config-with-keep-alive srv.keep-alive c1 in
+  http-server-config-with-max-requests srv.max-requests-per-conn c2
+
+run-server: BeaconConfig -> [IO] Int
+run-server cfg =
+  case acme-validate-config cfg.acme of
+    Err ae -> do
+      log-error (acme-error-message ae)
+      1
+    Ok _ ->
+      if cfg.tls.enabled || cfg.acme.enabled then do
+        log-error "beacon: TLS and ACME are planned for Milestone 2; set tls.enabled = false and acme.enabled = false"
+        1
+      else do
+        let srv = cfg.server
+        let st = cfg.static
+        let http-cfg = build-http-config srv
+        log-info (string-concat-all
+          (Cons "beacon listening on http://"
+          (Cons srv.host
+          (Cons ":"
+          (Cons (string-from-nat srv.port)
+          (Cons " (root: "
+          (Cons st.root
+          (Cons ")" Nil))))))))
+        res <- http-listen-and-serve-with http-cfg srv.host srv.port 0 (static-handler st)
+        case res of
+          Ok _ -> 0
+          Err err -> do
+            log-error (http-server-error-message err)
+            1
+
+main: [IO] Int
+main = do
+  args-res <- process-args
+  case args-res of
+    Err _ -> do
+      log-error "beacon: failed to read process arguments"
+      1
+    Ok cli-args ->
+      case parse-args cli-args of
+        CliShowHelp -> do
+          log-info usage-text
+          0
+        CliError msg -> do
+          log-error (string-concat "beacon: " msg)
+          log-error usage-text
+          2
+        CliRun cfg-path -> do
+          cfg-res <- load-beacon-config cfg-path
+          case cfg-res of
+            Err ce -> do
+              log-error (config-error-message ce)
+              1
+            Ok cfg -> run-server cfg

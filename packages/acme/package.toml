@@ -1,0 +1,9 @@
+schema = 2
+name = "beacon/acme"
+version = "0.1.0"
+
+modules = [
+  { name = "acme/types", path = "src/acme/types.cinch" },
+  { name = "acme/client", path = "src/acme/client.cinch" },
+  { name = "acme", path = "src/acme.cinch", facade = true },
+]

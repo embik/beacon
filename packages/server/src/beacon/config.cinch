@@ -1,0 +1,257 @@
+-- TOML configuration standard (schema v1) for Beacon.
+
+import acme/types
+import data/bool
+import data/bytes
+import data/int
+import data/list
+import data/nat
+import data/option
+import data/path
+import data/result
+import data/string
+import effect/fs
+import text/show (nat-to-string)
+import text/toml
+
+export ServerConfig (..), StaticConfig (..), TlsConfig (..), BeaconConfig (..)
+export ConfigError (..), config-error-message
+export beacon-config-default, parse-beacon-config, load-beacon-config
+
+data ServerConfig = {
+  host: String,
+  port: Nat,
+  max-header-bytes: Nat,
+  max-body-bytes: Nat,
+  keep-alive: Bool,
+  max-requests-per-conn: Nat
+}
+
+data StaticConfig = {
+  root: String,
+  index: String
+}
+
+data TlsConfig = {
+  enabled: Bool
+}
+
+data BeaconConfig = {
+  server: ServerConfig,
+  static: StaticConfig,
+  tls: TlsConfig,
+  acme: AcmeConfig
+}
+
+data ConfigError
+  | ConfigReadError: String -> String -> ConfigError
+  | ConfigUtf8Error: String -> ConfigError
+  | ConfigTomlError: TomlError -> ConfigError
+  | ConfigInvalidField: String -> String -> ConfigError
+
+config-error-message: ConfigError -> String
+config-error-message err = case err of
+  ConfigReadError path reason ->
+    string-concat-all (Cons "config: cannot read " (Cons path (Cons ": " (Cons reason Nil))))
+  ConfigUtf8Error path ->
+    string-concat "config: file is not valid UTF-8: " path
+  ConfigTomlError te ->
+    render-toml-error te
+  ConfigInvalidField field reason ->
+    string-concat-all (Cons "config: invalid " (Cons field (Cons ": " (Cons reason Nil))))
+
+render-toml-error: TomlError -> String
+render-toml-error err = case err of
+  TomlSyntax line msg ->
+    string-concat-all (Cons "config: TOML syntax error on line " (Cons (nat-to-string line) (Cons ": " (Cons msg Nil))))
+  TomlDuplicateKey key ->
+    string-concat "config: duplicate TOML key: " key
+  TomlDateTime line ->
+    string-concat "config: invalid TOML datetime on line " (nat-to-string line)
+  TomlNotRepresentable msg ->
+    string-concat "config: TOML value not representable: " msg
+
+render-fs-error: FsError -> String
+render-fs-error err = case err of
+  NotFound -> "file not found"
+  PermissionDenied -> "permission denied"
+  AlreadyExists -> "already exists"
+  NotADirectory -> "not a directory"
+  IsADirectory -> "is a directory"
+  _ -> "filesystem I/O error"
+
+server-config-default: ServerConfig
+server-config-default = ServerConfig
+  { host = "127.0.0.1"
+  , port = 8080
+  , max-header-bytes = 1048576
+  , max-body-bytes = 10485760
+  , keep-alive = True
+  , max-requests-per-conn = 0
+  }
+
+static-config-default: StaticConfig
+static-config-default = StaticConfig
+  { root = "./public"
+  , index = "index.html"
+  }
+
+tls-config-default: TlsConfig
+tls-config-default = TlsConfig { enabled = False }
+
+beacon-config-default: BeaconConfig
+beacon-config-default = BeaconConfig
+  { server = server-config-default
+  , static = static-config-default
+  , tls = tls-config-default
+  , acme = acme-config-default
+  }
+
+-- Table lookup helpers.
+
+table-lookup: String -> List (String, TomlValue) -> Option TomlValue
+table-lookup key entries = case entries of
+  Nil -> None
+  Cons pair rest -> case pair of
+    (k, v) -> if k == key then Some v else table-lookup key rest
+
+opt-table: String -> List (String, TomlValue) -> Result ConfigError (List (String, TomlValue))
+opt-table key entries = case table-lookup key entries of
+  None -> Ok Nil
+  Some v -> case v of
+    TTable sub -> Ok sub
+    _ -> Err (ConfigInvalidField key "expected a TOML table")
+
+opt-string: String -> String -> String -> List (String, TomlValue) -> Result ConfigError String
+opt-string field key def entries = case table-lookup key entries of
+  None -> Ok def
+  Some v -> case v of
+    TString s -> Ok s
+    _ -> Err (ConfigInvalidField field "expected a string")
+
+opt-bool: String -> String -> Bool -> List (String, TomlValue) -> Result ConfigError Bool
+opt-bool field key def entries = case table-lookup key entries of
+  None -> Ok def
+  Some v -> case v of
+    TBool b -> Ok b
+    _ -> Err (ConfigInvalidField field "expected a boolean")
+
+opt-nat: String -> String -> Nat -> List (String, TomlValue) -> Result ConfigError Nat
+opt-nat field key def entries = case table-lookup key entries of
+  None -> Ok def
+  Some v -> case v of
+    TInteger n ->
+      if n < 0 then
+        Err (ConfigInvalidField field "expected a non-negative integer")
+      else
+        Ok (nat-from-int n)
+    _ -> Err (ConfigInvalidField field "expected an integer")
+
+parse-string-list: String -> List TomlValue -> Result ConfigError (List String)
+parse-string-list field items = case items of
+  Nil -> Ok Nil
+  Cons item rest -> case item of
+    TString s -> case parse-string-list field rest of
+      Err e -> Err e
+      Ok tail -> Ok (Cons s tail)
+    _ -> Err (ConfigInvalidField field "expected an array of strings")
+
+opt-string-list: String -> String -> List String -> List (String, TomlValue) -> Result ConfigError (List String)
+opt-string-list field key def entries = case table-lookup key entries of
+  None -> Ok def
+  Some v -> case v of
+    TArray items -> parse-string-list field items
+    _ -> Err (ConfigInvalidField field "expected an array of strings")
+
+bind-res: forall a b. Result ConfigError a -> (a -> Result ConfigError b) -> Result ConfigError b
+bind-res r f = case r of
+  Err e -> Err e
+  Ok v -> f v
+
+parse-server-section: List (String, TomlValue) -> Result ConfigError ServerConfig
+parse-server-section tbl =
+  let d = server-config-default in
+  bind-res (opt-string "server.host" "host" d.host tbl) (\host ->
+  bind-res (opt-nat "server.port" "port" d.port tbl) (\port ->
+  bind-res (opt-nat "server.max_header_bytes" "max_header_bytes" d.max-header-bytes tbl) (\max-hdr ->
+  bind-res (opt-nat "server.max_body_bytes" "max_body_bytes" d.max-body-bytes tbl) (\max-body ->
+  bind-res (opt-bool "server.keep_alive" "keep_alive" d.keep-alive tbl) (\keep-alive ->
+  bind-res (opt-nat "server.max_requests_per_conn" "max_requests_per_conn" d.max-requests-per-conn tbl) (\max-reqs ->
+    if port == 0 || port > 65535 then
+      Err (ConfigInvalidField "server.port" "must be between 1 and 65535")
+    else if string-byte-length host == 0 then
+      Err (ConfigInvalidField "server.host" "must not be empty")
+    else
+      Ok (ServerConfig
+        { host = host
+        , port = port
+        , max-header-bytes = max-hdr
+        , max-body-bytes = max-body
+        , keep-alive = keep-alive
+        , max-requests-per-conn = max-reqs
+        })))))))
+
+parse-static-section: List (String, TomlValue) -> Result ConfigError StaticConfig
+parse-static-section tbl =
+  let d = static-config-default in
+  bind-res (opt-string "static.root" "root" d.root tbl) (\root ->
+  bind-res (opt-string "static.index" "index" d.index tbl) (\index ->
+    if string-byte-length root == 0 then
+      Err (ConfigInvalidField "static.root" "must not be empty")
+    else
+      Ok (StaticConfig { root = root, index = index })))
+
+parse-tls-section: List (String, TomlValue) -> Result ConfigError TlsConfig
+parse-tls-section tbl =
+  let d = tls-config-default in
+  bind-res (opt-bool "tls.enabled" "enabled" d.enabled tbl) (\enabled ->
+    Ok (TlsConfig { enabled = enabled }))
+
+parse-acme-section: List (String, TomlValue) -> Result ConfigError AcmeConfig
+parse-acme-section tbl =
+  let d = acme-config-default in
+  bind-res (opt-bool "acme.enabled" "enabled" d.enabled tbl) (\enabled ->
+  bind-res (opt-string "acme.directory_url" "directory_url" d.directory-url tbl) (\dir-url ->
+  bind-res (opt-string "acme.email" "email" d.email tbl) (\email ->
+  bind-res (opt-string-list "acme.domains" "domains" d.domains tbl) (\domains ->
+  bind-res (opt-string "acme.cache_dir" "cache_dir" d.cache-dir tbl) (\cache-dir ->
+    Ok (AcmeConfig
+      { enabled = enabled
+      , directory-url = dir-url
+      , email = email
+      , domains = domains
+      , cache-dir = cache-dir
+      }))))))
+
+parse-beacon-table: List (String, TomlValue) -> Result ConfigError BeaconConfig
+parse-beacon-table entries =
+  bind-res (opt-table "server" entries) (\srv-tbl ->
+  bind-res (opt-table "static" entries) (\st-tbl ->
+  bind-res (opt-table "tls" entries) (\tls-tbl ->
+  bind-res (opt-table "acme" entries) (\acme-tbl ->
+  bind-res (parse-server-section srv-tbl) (\srv ->
+  bind-res (parse-static-section st-tbl) (\st ->
+  bind-res (parse-tls-section tls-tbl) (\tls ->
+  bind-res (parse-acme-section acme-tbl) (\acme ->
+    Ok (BeaconConfig
+      { server = srv
+      , static = st
+      , tls = tls
+      , acme = acme
+      })))))))))
+
+parse-beacon-config: String -> Result ConfigError BeaconConfig
+parse-beacon-config src = case toml-decode src of
+  Err te -> Err (ConfigTomlError te)
+  Ok root-val -> case root-val of
+    TTable entries -> parse-beacon-table entries
+    _ -> Err (ConfigInvalidField "root" "expected a TOML document table")
+
+load-beacon-config: String -> [IO] Result ConfigError BeaconConfig
+load-beacon-config path = do
+  raw <- fs-read (path-from-string path)
+  case raw of
+    Err fe -> Err (ConfigReadError path (render-fs-error fe))
+    Ok bs -> case string-from-bytes bs of
+      None -> Err (ConfigUtf8Error path)
+      Some text -> parse-beacon-config text

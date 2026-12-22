@@ -1,0 +1,48 @@
+-- ACME (RFC 8555) domain types for Beacon.
+-- Milestone 1 defines the public data contract; Milestone 2 implements the protocol.
+
+import data/bool
+import data/bytes
+import data/list
+import data/string
+
+export AcmeConfig (..), acme-config-default
+export ChallengeKind (..), AcmeError (..), acme-error-message
+export CertBundle (..)
+
+data AcmeConfig = {
+  enabled: Bool,
+  directory-url: String,
+  email: String,
+  domains: List String,
+  cache-dir: String
+}
+
+acme-config-default: AcmeConfig
+acme-config-default = AcmeConfig
+  { enabled = False
+  , directory-url = "https://acme-staging-v02.api.letsencrypt.org/directory"
+  , email = ""
+  , domains = Nil
+  , cache-dir = "./acme-cache"
+  }
+
+data ChallengeKind
+  | ChallengeHttp01: ChallengeKind
+  | ChallengeTlsAlpn01: ChallengeKind
+
+data AcmeError
+  | AcmeNotImplemented: String -> AcmeError
+  | AcmeInvalidConfig: String -> AcmeError
+  | AcmeProtocolError: String -> AcmeError
+
+acme-error-message: AcmeError -> String
+acme-error-message err = case err of
+  AcmeNotImplemented msg -> string-concat "acme: not implemented: " msg
+  AcmeInvalidConfig msg -> string-concat "acme: invalid config: " msg
+  AcmeProtocolError msg -> string-concat "acme: protocol error: " msg
+
+data CertBundle = {
+  cert-pem: Bytes,
+  key-pem: Bytes
+}
