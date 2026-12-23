@@ -4,7 +4,6 @@ import acme/client
 import acme/types
 import beacon/config
 import beacon/log
-import beacon/static
 import beacon/tls
 import beacon/uring
 import data/bool
@@ -12,7 +11,6 @@ import data/list
 import data/nat
 import data/result
 import data/string
-import effect/http/server
 import effect/process
 
 data CliAction
@@ -37,13 +35,6 @@ parse-args args = case args of
 usage-text: String
 usage-text = "usage: beacon [--config <path>] [--help]"
 
-build-http-config: ServerConfig -> HttpServerConfig
-build-http-config srv =
-  let c0 = http-server-config-default in
-  let c1 = http-server-config-with-limits srv.max-header-bytes srv.max-body-bytes c0 in
-  let c2 = http-server-config-with-keep-alive srv.keep-alive c1 in
-  http-server-config-with-max-requests srv.max-requests-per-conn c2
-
 run-server: BeaconConfig -> [IO, MVar] Int
 run-server cfg =
   case acme-validate-config cfg.acme of
@@ -57,7 +48,6 @@ run-server cfg =
       else do
         let srv = cfg.server
         let st = cfg.static
-        let http-cfg = build-http-config srv
         if cfg.tls.enabled then do
             tls-res <- load-server-tls-config cfg.tls
             case tls-res of

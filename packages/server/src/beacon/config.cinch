@@ -14,7 +14,7 @@ import effect/fs
 import text/show (nat-to-string)
 import text/toml
 
-export ServerConfig (..), StaticConfig (..), TlsConfig (..), BeaconConfig (..)
+export ServerConfig (..), CacheRule (..), StaticConfig (..), TlsConfig (..), BeaconConfig (..)
 export ConfigError (..), config-error-message
 export beacon-config-default, parse-beacon-config, load-beacon-config
 
@@ -29,9 +29,15 @@ data ServerConfig = {
   max-requests-per-conn: Nat
 }
 
+data CacheRule = {
+  path: String,
+  cache-control: String
+}
+
 data StaticConfig = {
   root: String,
-  index: String
+  index: String,
+  cache: List CacheRule
 }
 
 data TlsConfig = {
@@ -100,6 +106,7 @@ static-config-default: StaticConfig
 static-config-default = StaticConfig
   { root = "./public"
   , index = "index.html"
+  , cache = Nil
   }
 
 tls-config-default: TlsConfig
@@ -209,15 +216,44 @@ parse-server-section tbl =
         , max-requests-per-conn = max-reqs
         })))))))))
 
+parse-cache-rule: TomlValue -> Result ConfigError CacheRule
+parse-cache-rule val = case val of
+  TTable entries ->
+    bind-res (opt-string "static.cache.path" "path" "" entries) (\p ->
+    bind-res (opt-string "static.cache.cache_control" "cache_control" "" entries) (\cc ->
+      if string-byte-length p == 0 then
+        Err (ConfigInvalidField "static.cache.path" "must not be empty")
+      else if string-byte-length cc == 0 then
+        Err (ConfigInvalidField "static.cache.cache_control" "must not be empty")
+      else
+        Ok (CacheRule { path = p, cache-control = cc })))
+  _ -> Err (ConfigInvalidField "static.cache" "expected a table entry")
+
+parse-cache-rules: List TomlValue -> Result ConfigError (List CacheRule)
+parse-cache-rules items = case items of
+  Nil -> Ok Nil
+  Cons item rest ->
+    bind-res (parse-cache-rule item) (\rule ->
+    bind-res (parse-cache-rules rest) (\tail ->
+      Ok (Cons rule tail)))
+
+opt-cache-rules: List (String, TomlValue) -> Result ConfigError (List CacheRule)
+opt-cache-rules entries = case table-lookup "cache" entries of
+  None -> Ok Nil
+  Some v -> case v of
+    TArray items -> parse-cache-rules items
+    _ -> Err (ConfigInvalidField "static.cache" "expected an array of tables")
+
 parse-static-section: List (String, TomlValue) -> Result ConfigError StaticConfig
 parse-static-section tbl =
   let d = static-config-default in
   bind-res (opt-string "static.root" "root" d.root tbl) (\root ->
   bind-res (opt-string "static.index" "index" d.index tbl) (\index ->
+  bind-res (opt-cache-rules tbl) (\cache ->
     if string-byte-length root == 0 then
       Err (ConfigInvalidField "static.root" "must not be empty")
     else
-      Ok (StaticConfig { root = root, index = index })))
+      Ok (StaticConfig { root = root, index = index, cache = cache }))))
 
 parse-tls-section: List (String, TomlValue) -> Result ConfigError TlsConfig
 parse-tls-section tbl =

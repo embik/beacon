@@ -1,20 +1,24 @@
--- Static file HTTP handler with lexical path confinement.
+-- Static file HTTP handler with lexical path confinement, ETag / 304 Not Modified,
+-- Last-Modified (IMF-fixdate), per-path Cache-Control rules, and secure-by-default headers.
 
 import beacon/config
 import beacon/log
 import beacon/mime
 import data/bool
 import data/bytes
+import data/list
+import data/machine
 import data/nat
 import data/option
 import data/path
 import data/result
 import data/string
+import effect/file (fs-stat, file-stat-size, file-stat-mtime-ns)
 import effect/fs
-import effect/http/server
+import engine/timer (coarse-clock-new, coarse-clock-destroy, coarse-date-refresh, coarse-date-to-string)
 import text/http
 
-export static-handler, handle-static-parts
+export handle-static-parts
 
 -- Reject unsafe request paths before joining with the configured static root.
 has-unsafe-bytes: Bytes -> Nat -> Bool
@@ -30,7 +34,7 @@ has-unsafe-bytes bs i =
 
 strip-leading-slash: String -> String
 strip-leading-slash s =
-  if string-has-prefix s "/" then
+  if string-has-prefix "/" s then
     string-slice s 1 (string-byte-length s)
   else
     s
@@ -51,51 +55,106 @@ resolve-safe-path cfg raw-path =
     else
       Some (path-join root-path (path-from-string rel))
 
-serve-file: Path -> Bool -> [IO] HttpWireResponse
-serve-file target head-only = do
-  read-res <- fs-read target
-  case read-res of
-    Err NotFound -> http-response-error status-not-found "404 not found"
-    Err PermissionDenied -> http-response-error status-forbidden "403 forbidden"
-    Err _ -> http-response-error status-internal-server-error "500 internal server error"
-    Ok body ->
-      let ct = content-type-for-path (path-to-string target) in
-      let payload = if head-only then bytes-new 0 else body in
-      let r0 = http-response-bytes status-ok ct payload in
-      resp-with-header r0 "X-Content-Type-Options" "nosniff"
+default-cache-control: String
+default-cache-control = "public, max-age=0, must-revalidate"
 
-handle-resolved: StaticConfig -> Path -> Bool -> [IO] HttpWireResponse
-handle-resolved cfg target head-only = do
+match-cache-control: List CacheRule -> String -> String
+match-cache-control rules req-path = case rules of
+  Nil -> default-cache-control
+  Cons rule rest ->
+    if string-has-prefix rule.path req-path then
+      rule.cache-control
+    else
+      match-cache-control rest req-path
+
+etag-matches: Option String -> String -> Bool
+etag-matches inm etag = case inm of
+  None -> False
+  Some hdr -> hdr == "*" || hdr == etag || string-has-substring hdr etag
+
+format-http-date: U64 -> [IO, MVar] String
+format-http-date unix-sec = do
+  mclock <- coarse-clock-new
+  case mclock of
+    None -> ""
+    Some clock -> do
+      _ <- coarse-date-refresh clock unix-sec
+      date <- coarse-date-to-string clock
+      coarse-clock-destroy clock
+      date
+
+apply-security-headers: Bool -> HttpWireResponse -> HttpWireResponse
+apply-security-headers is-tls resp =
+  let r1 = resp-with-header resp "X-Content-Type-Options" "nosniff" in
+  let r2 = resp-with-header r1 "Referrer-Policy" "strict-origin-when-cross-origin" in
+  let r3 = resp-with-header r2 "X-Frame-Options" "DENY" in
+  if is-tls then
+    resp-with-header r3 "Strict-Transport-Security" "max-age=31536000; includeSubDomains"
+  else
+    r3
+
+serve-file: StaticConfig -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] HttpWireResponse
+serve-file cfg is-tls req-path target head-only inm = do
+  stat-res <- fs-stat target
+  case stat-res of
+    Err NotFound -> apply-security-headers is-tls (http-response-error status-not-found "404 not found")
+    Err PermissionDenied -> apply-security-headers is-tls (http-response-error status-forbidden "403 forbidden")
+    Err _ -> apply-security-headers is-tls (http-response-error status-internal-server-error "500 internal server error")
+    Ok st -> do
+      let size = file-stat-size st
+      let mtime-ns = file-stat-mtime-ns st
+      let mtime-u64 = if lt-i64 mtime-ns 0 then 0 else wrapping-i64-to-u64 mtime-ns
+      let mtime-sec = div-u64 mtime-u64 1000000000
+      let etag = string-concat-all (Cons "\"" (Cons (string-from-hex-u64 mtime-sec) (Cons "-" (Cons (string-from-hex-u64 size) (Cons "\"" Nil)))))
+      last-mod <- format-http-date mtime-sec
+      let cc = match-cache-control cfg.cache req-path
+      if etag-matches inm etag then
+        let r0 = http-response-new status-not-modified http-header-empty (bytes-new 0) in
+        let r1 = resp-with-header r0 "ETag" etag in
+        let r2 = resp-with-header r1 "Last-Modified" last-mod in
+        let r3 = resp-with-header r2 "Cache-Control" cc in
+        apply-security-headers is-tls r3
+        else do
+          read-res <- fs-read target
+          case read-res of
+            Err NotFound -> apply-security-headers is-tls (http-response-error status-not-found "404 not found")
+            Err PermissionDenied -> apply-security-headers is-tls (http-response-error status-forbidden "403 forbidden")
+            Err _ -> apply-security-headers is-tls (http-response-error status-internal-server-error "500 internal server error")
+            Ok body ->
+              let ct = content-type-for-path (path-to-string target) in
+              let payload = if head-only then bytes-new 0 else body in
+              let r0 = http-response-bytes status-ok ct payload in
+              let r1 = resp-with-header r0 "ETag" etag in
+              let r2 = resp-with-header r1 "Last-Modified" last-mod in
+              let r3 = resp-with-header r2 "Cache-Control" cc in
+              apply-security-headers is-tls r3
+
+handle-resolved: StaticConfig -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] HttpWireResponse
+handle-resolved cfg is-tls req-path target head-only inm = do
   meta-res <- fs-metadata target
   case meta-res of
-    Err NotFound -> http-response-error status-not-found "404 not found"
-    Err PermissionDenied -> http-response-error status-forbidden "403 forbidden"
-    Err _ -> http-response-error status-internal-server-error "500 internal server error"
+    Err NotFound -> apply-security-headers is-tls (http-response-error status-not-found "404 not found")
+    Err PermissionDenied -> apply-security-headers is-tls (http-response-error status-forbidden "403 forbidden")
+    Err _ -> apply-security-headers is-tls (http-response-error status-internal-server-error "500 internal server error")
     Ok file-meta -> case file-meta-kind file-meta of
-      FileIsFile -> serve-file target head-only
+      FileIsFile -> serve-file cfg is-tls req-path target head-only inm
       FileIsDirectory ->
         if string-byte-length cfg.index == 0 then
-          http-response-error status-forbidden "403 forbidden"
+          apply-security-headers is-tls (http-response-error status-forbidden "403 forbidden")
         else
-          serve-file (path-join target (path-from-string cfg.index)) head-only
-      FileIsOther -> http-response-error status-forbidden "403 forbidden"
+          serve-file cfg is-tls req-path (path-join target (path-from-string cfg.index)) head-only inm
+      FileIsOther -> apply-security-headers is-tls (http-response-error status-forbidden "403 forbidden")
 
-handle-static-parts: StaticConfig -> String -> String -> [IO] HttpWireResponse
-handle-static-parts cfg method path =
+handle-static-parts: StaticConfig -> Bool -> String -> String -> Option String -> [IO, MVar] HttpWireResponse
+handle-static-parts cfg is-tls method path inm =
   if method == method-get || method == method-head then
     let head-only = method == method-head in
     case resolve-safe-path cfg path of
-      None -> http-response-error status-bad-request "400 bad request"
+      None -> apply-security-headers is-tls (http-response-error status-bad-request "400 bad request")
       Some target -> do
-        resp <- handle-resolved cfg target head-only
+        resp <- handle-resolved cfg is-tls path target head-only inm
         log-info (string-concat-all (Cons method (Cons " " (Cons path (Cons " -> " (Cons (string-from-nat (resp-status resp)) Nil))))))
         resp
   else
     let r = http-response-error status-method-not-allowed "405 method not allowed" in
-    resp-with-header r "Allow" "GET, HEAD"
-
-handle-static-request: StaticConfig -> HttpWireRequest -> [IO] HttpWireResponse
-handle-static-request cfg req = handle-static-parts cfg (req-method req) (req-path req)
-
-static-handler: StaticConfig -> HttpHandler
-static-handler cfg = http-handler-func (\req -> handle-static-request cfg req)
+    apply-security-headers is-tls (resp-with-header r "Allow" "GET, HEAD")

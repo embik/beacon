@@ -18,9 +18,11 @@ import data/string
 import effect/random (random-bytes)
 import engine/reactor/linux
 import engine/types (Fd, IoToken, Completion)
-import net/http/hpack/codec (HpackHeader, hpack-header-read-at)
+import net/http/hpack/codec (HpackHeader, HpackEncoder, HpackWriteResult, hpack-ok, hpack-header-read-at, hpack-encoder-flush-size-updates, hpack-encode-header)
 import net/http/types (hdr-method, hdr-path)
 import net/http/v2/conn
+import net/http/v2/frame (h2-frame-header-len, h2-frame-headers, h2-frame-data, h2-flag-end-headers, h2-flag-end-stream, h2-frame-write-headroom-raw)
+import net/http/v2/stream (h2-stream-close)
 import net/tls/fast
 import prim/atomic (raw-load-u8)
 import text/http
@@ -202,23 +204,106 @@ decrypt-tls-records fast buf = do
   (ok, closed, plain, rem)
 
 -- ---------------------------------------------------------------------------
--- HTTP/2 header extraction and plaintext frame step.
+-- HTTP/2 header extraction, HPACK response encoding, and plaintext frame step.
 -- ---------------------------------------------------------------------------
 
-extract-h2-headers: I64 -> I64 -> U32 -> U32 -> String -> String -> [MVar] (String, String)
-extract-h2-headers hdrs-addr text-addr i count cur-method cur-path =
-  if ge-u32 i count then (cur-method, cur-path)
+extract-h2-headers: I64 -> I64 -> U32 -> U32 -> String -> String -> Option String -> [MVar] (String, String, Option String)
+extract-h2-headers hdrs-addr text-addr i count cur-method cur-path cur-inm =
+  if ge-u32 i count then (cur-method, cur-path, cur-inm)
   else do
     h <- hpack-header-read-at hdrs-addr i
     let nxt = wrapping-add-u32 i 1
     if eq-u8 h.hh-known hdr-method then do
         m <- read-ptr-string text-addr h.hh-val-off h.hh-val-len
-        extract-h2-headers hdrs-addr text-addr nxt count m cur-path
+        extract-h2-headers hdrs-addr text-addr nxt count m cur-path cur-inm
       else if eq-u8 h.hh-known hdr-path then do
         p <- read-ptr-string text-addr h.hh-val-off h.hh-val-len
-        extract-h2-headers hdrs-addr text-addr nxt count cur-method p
-      else
-        extract-h2-headers hdrs-addr text-addr nxt count cur-method cur-path
+        extract-h2-headers hdrs-addr text-addr nxt count cur-method p cur-inm
+      else do
+        n <- read-ptr-string text-addr h.hh-name-off h.hh-name-len
+        if n == "if-none-match" then do
+            v <- read-ptr-string text-addr h.hh-val-off h.hh-val-len
+            extract-h2-headers hdrs-addr text-addr nxt count cur-method cur-path (Some v)
+          else
+            extract-h2-headers hdrs-addr text-addr nxt count cur-method cur-path cur-inm
+
+ascii-lower-bytes-loop: Bytes -> Bytes -> Nat -> Bytes
+ascii-lower-bytes-loop src dst i =
+  if i >= bytes-len src then dst
+  else
+    let b = bytes-get-u8 src i in
+    let lb = if ge-u8 b 65 && le-u8 b 90 then wrapping-add-u8 b 32 else b in
+    let _ = if i < bytes-len dst then bytes-set-u8 dst i lb else () in
+    ascii-lower-bytes-loop src dst (i + 1)
+
+lower-ascii-bytes: String -> Bytes
+lower-ascii-bytes s =
+  let src = string-to-bytes s in
+  ascii-lower-bytes-loop src (bytes-new (bytes-len src)) 0
+
+hpack-write-pair: HpackEncoder -> Bytes -> Bytes -> Bytes -> U32 -> U32 -> [MVar] U32
+hpack-write-pair enc name-bs val-bs tx-buf pos cap = do
+  r <- hpack-encode-header enc
+    (bytes-data name-bs) (nat-to-u32-clamped (bytes-len name-bs))
+    (bytes-data val-bs) (nat-to-u32-clamped (bytes-len val-bs))
+    (bytes-data tx-buf) pos cap
+  let _ = hold-bytes name-bs (hold-bytes val-bs (hold-bytes tx-buf r.hw-next-pos))
+  if eq-u32 r.hw-status hpack-ok then r.hw-next-pos else pos
+
+hpack-write-header-list: HpackEncoder -> List (String, String) -> Bytes -> U32 -> U32 -> [MVar] U32
+hpack-write-header-list enc pairs tx-buf pos cap = case pairs of
+  Nil -> pos
+  Cons pair rest -> case pair of
+    (k, v) -> do
+      let kb = lower-ascii-bytes k
+      let vb = string-to-bytes v
+      p2 <- hpack-write-pair enc kb vb tx-buf pos cap
+      hpack-write-header-list enc rest tx-buf p2 cap
+
+#[diverges]
+write-h2-data-frames: U32 -> Bytes -> Nat -> Nat -> Bytes -> U32 -> U32 -> [MVar] U32
+write-h2-data-frames sid body off total tx-buf pos cap =
+  if off >= total then pos
+  else
+    let rem = total - off in
+    let chunk = if rem > 16384 then 16384 else rem in
+    let need = wrapping-add-u32 (nat-to-u32-clamped chunk) h2-frame-header-len in
+    if lt-u32 (saturating-sub-u32 cap pos) need then pos
+    else do
+      let payload-pos = wrapping-add-u32 pos h2-frame-header-len
+      let payload-pos-nat = u32-to-nat payload-pos
+      let _ = (if payload-pos-nat + chunk <= bytes-len tx-buf && off + chunk <= bytes-len body then bytes-copy-range tx-buf body payload-pos-nat off chunk else ())
+      let is-last = off + chunk >= total
+      let flags = if is-last then h2-flag-end-stream else 0
+      let payload-addr = wrapping-add-i64 (bytes-data tx-buf) (u32-to-i64 payload-pos)
+      _ <- h2-frame-write-headroom-raw payload-addr h2-frame-data flags sid (nat-to-u32-clamped chunk)
+      let _ = hold-bytes tx-buf (hold-bytes body ())
+      let next-pos = wrapping-add-u32 payload-pos (nat-to-u32-clamped chunk)
+      write-h2-data-frames sid body (off + chunk) total tx-buf next-pos cap
+
+h2-send-response-full: H2Conn -> U32 -> HttpWireResponse -> Bytes -> U32 -> U32 -> [MVar] U32
+h2-send-response-full h2 sid resp tx-buf tx-pos tx-cap = do
+  let body = resp-body resp
+  let body-len = bytes-len body
+  let hdr-payload-pos = wrapping-add-u32 tx-pos h2-frame-header-len
+  enc <- h2-conn-hpack-encoder h2
+  r-sz <- hpack-encoder-flush-size-updates enc (bytes-data tx-buf) hdr-payload-pos tx-cap
+  let _ = hold-bytes tx-buf r-sz.hw-next-pos
+  let status-bs = string-to-bytes (string-from-nat (resp-status resp))
+  p1 <- hpack-write-pair enc (string-to-bytes ":status") status-bs tx-buf r-sz.hw-next-pos tx-cap
+  p2 <- hpack-write-header-list enc (http-header-to-pairs (resp-headers resp)) tx-buf p1 tx-cap
+  p3 <- if resp-status resp == status-not-modified then p2
+    else hpack-write-pair enc (string-to-bytes "content-length") (string-to-bytes (string-from-nat body-len)) tx-buf p2 tx-cap
+  let hblock-len = wrapping-sub-u32 p3 hdr-payload-pos
+  let hflags = if body-len == 0 then bit-or-u8 h2-flag-end-headers h2-flag-end-stream else h2-flag-end-headers
+  let hdr-addr = wrapping-add-i64 (bytes-data tx-buf) (u32-to-i64 hdr-payload-pos)
+  _ <- h2-frame-write-headroom-raw hdr-addr h2-frame-headers hflags sid hblock-len
+  let _ = hold-bytes tx-buf ()
+  final-pos <- if body-len == 0 then p3
+    else write-h2-data-frames sid body 0 body-len tx-buf p3 tx-cap
+  st <- h2-conn-streams h2
+  _ <- h2-stream-close st sid
+  final-pos
 
 #[diverges]
 drain-h2-plain: H2Conn -> Bytes -> U32 -> U32 -> List Bytes -> [MVar] (List Bytes, U32)
@@ -258,32 +343,29 @@ step-h2-plain st-cfg h2 rx-buf rx-off rx-len tx-buf tx-pos tx-cap out-acc =
         let next-off = wrapping-add-u32 rx-off fr.fr-consumed
         if eq-u32 fr.fr-status h2-feed-headers-ready then do
             hcnt <- h2-conn-decoded-hdr-count h2
-            (method, path) <- extract-h2-headers (h2-conn-decoded-hdrs-addr h2) (h2-conn-decoded-text-addr h2) 0 hcnt "GET" "/"
-            resp <- handle-static-parts st-cfg method path
-            let body = resp-body resp
-            let status-u16 = nat-to-u16-clamped (resp-status resp)
-            let body-len-u32 = nat-to-u32-clamped (bytes-len body)
-            let need = wrapping-add-u32 body-len-u32 256
+            (method, path, inm) <- extract-h2-headers (h2-conn-decoded-hdrs-addr h2) (h2-conn-decoded-text-addr h2) 0 hcnt "GET" "/" None
+            resp <- handle-static-parts st-cfg True method path inm
+            let body-len = bytes-len (resp-body resp)
+            let frame-overhead = ((body-len / 16384) + 2) * 16 + 1024
+            let need = nat-to-u32-clamped (body-len + frame-overhead)
             let avail = saturating-sub-u32 tx-cap fr.fr-tx-pos
             if gt-u32 fr.fr-tx-pos 0 && lt-u32 avail need then do
                 let chunk = slice-bytes tx-buf 0 (u32-to-nat fr.fr-tx-pos)
-                wr <- h2-conn-send-response h2 fr.fr-stream-id status-u16 (bytes-data body) body-len-u32 (bytes-data tx-buf) 0 tx-cap
-                let _ = hold-bytes body (hold-bytes tx-buf wr.wr-tx-pos)
+                next-tx <- h2-send-response-full h2 fr.fr-stream-id resp tx-buf 0 tx-cap
                 if eq-u32 fr.fr-consumed 0 then do
-                    (acc2, final-pos) <- drain-h2-plain h2 tx-buf wr.wr-tx-pos tx-cap (Cons chunk out-acc)
+                    (acc2, final-pos) <- drain-h2-plain h2 tx-buf next-tx tx-cap (Cons chunk out-acc)
                     let acc3 = if gt-u32 final-pos 0 then Cons (slice-bytes tx-buf 0 (u32-to-nat final-pos)) acc2 else acc2
                     (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), bytes-concat (reverse-list acc3 Nil))
                   else
-                    step-h2-plain st-cfg h2 rx-buf next-off rx-len tx-buf wr.wr-tx-pos tx-cap (Cons chunk out-acc)
+                    step-h2-plain st-cfg h2 rx-buf next-off rx-len tx-buf next-tx tx-cap (Cons chunk out-acc)
               else do
-                wr <- h2-conn-send-response h2 fr.fr-stream-id status-u16 (bytes-data body) body-len-u32 (bytes-data tx-buf) fr.fr-tx-pos tx-cap
-                let _ = hold-bytes body (hold-bytes tx-buf wr.wr-tx-pos)
+                next-tx <- h2-send-response-full h2 fr.fr-stream-id resp tx-buf fr.fr-tx-pos tx-cap
                 if eq-u32 fr.fr-consumed 0 then do
-                    (acc2, final-pos) <- drain-h2-plain h2 tx-buf wr.wr-tx-pos tx-cap out-acc
+                    (acc2, final-pos) <- drain-h2-plain h2 tx-buf next-tx tx-cap out-acc
                     let acc3 = if gt-u32 final-pos 0 then Cons (slice-bytes tx-buf 0 (u32-to-nat final-pos)) acc2 else acc2
                     (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), bytes-concat (reverse-list acc3 Nil))
                   else
-                    step-h2-plain st-cfg h2 rx-buf next-off rx-len tx-buf wr.wr-tx-pos tx-cap out-acc
+                    step-h2-plain st-cfg h2 rx-buf next-off rx-len tx-buf next-tx tx-cap out-acc
           else if eq-u32 fr.fr-status h2-feed-goaway || eq-u32 fr.fr-status h2-feed-error then do
             let acc2 = if gt-u32 fr.fr-tx-pos 0 then Cons (slice-bytes tx-buf 0 (u32-to-nat fr.fr-tx-pos)) out-acc else out-acc
             let out = case acc2 of
@@ -304,8 +386,8 @@ step-h2-plain st-cfg h2 rx-buf rx-off rx-len tx-buf tx-pos tx-cap out-acc =
 
 -- Process HTTP/1.1 requests in plaintext buffer.
 #[diverges]
-step-h1-plain: StaticConfig -> Bytes -> List Bytes -> [IO] (Bool, Bytes, Bytes)
-step-h1-plain st-cfg buf out-acc =
+step-h1-plain: StaticConfig -> Bool -> Bytes -> List Bytes -> [IO, MVar] (Bool, Bytes, Bytes)
+step-h1-plain st-cfg is-tls buf out-acc =
   if bytes-len buf == 0 then
     let out = case out-acc of
           Nil -> bytes-new 0
@@ -314,14 +396,14 @@ step-h1-plain st-cfg buf out-acc =
     in (True, bytes-new 0, out)
   else case http-parse-request-limit 1048576 10485760 buf of
     Ok (req, used) -> do
-      resp0 <- handle-static-parts st-cfg (req-method req) (req-path req)
+      resp0 <- handle-static-parts st-cfg is-tls (req-method req) (req-path req) (req-header req "If-None-Match")
       let closing = req-close req
       let resp1 = if closing then resp-with-header resp0 "Connection" "close" else resp0
       let wire = http-render-response-for (req-method req) resp1
       if closing then
         (False, bytes-new 0, bytes-concat (reverse-list (Cons wire out-acc) Nil))
         else
-          step-h1-plain st-cfg (slice-bytes buf used (bytes-len buf)) (Cons wire out-acc)
+          step-h1-plain st-cfg is-tls (slice-bytes buf used (bytes-len buf)) (Cons wire out-acc)
     Err HttpProtoIncomplete ->
       let out = case out-acc of
             Nil -> bytes-new 0
@@ -477,7 +559,7 @@ handle-recv-h1 rx st-cfg conns key slot fast h1-rx incoming = do
           hash-map-insert-nat key s1 conns
     else do
       let rx-comb = if bytes-len h1-rx == 0 then plain else bytes-concat (Cons h1-rx (Cons plain Nil))
-      (keep-open, h1-rem, out-plain) <- step-h1-plain st-cfg rx-comb Nil
+      (keep-open, h1-rem, out-plain) <- step-h1-plain st-cfg True rx-comb Nil
       out-wire <- seal-tls-records fast out-plain
       let s1 = ConnSlot
             { ..slot
@@ -505,7 +587,7 @@ handle-recv rx st-cfg tx-scratch tx-cap conns fd-raw res =
         case slot.slot-phase of
           PhasePlain h1-rx -> do
             let rx-comb = if bytes-len h1-rx == 0 then incoming else bytes-concat (Cons h1-rx (Cons incoming Nil))
-            (keep-open, h1-rem, out-wire) <- step-h1-plain st-cfg rx-comb Nil
+            (keep-open, h1-rem, out-wire) <- step-h1-plain st-cfg False rx-comb Nil
             let s1 = ConnSlot { ..slot, slot-phase = PhasePlain h1-rem, slot-closing = not keep-open }
             s2 <- enqueue-send rx s1 out-wire
             if s2.slot-closing && not s2.slot-send-inflight then
@@ -540,7 +622,7 @@ handle-recv rx st-cfg tx-scratch tx-cap conns fd-raw res =
                     else do
                       let s2 = ConnSlot { ..s1, slot-phase = PhaseH1 fast (bytes-new 0) }
                       if bytes-len app-data > 0 then do
-                          (keep-open, h1-rem, out-plain) <- step-h1-plain st-cfg app-data Nil
+                          (keep-open, h1-rem, out-plain) <- step-h1-plain st-cfg True app-data Nil
                           resp-wire <- seal-tls-records fast out-plain
                           let s3 = ConnSlot { ..s2, slot-phase = PhaseH1 fast h1-rem, slot-closing = not keep-open }
                           s4 <- enqueue-send rx s3 resp-wire
