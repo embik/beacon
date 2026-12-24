@@ -8,6 +8,7 @@ modules = [
   { name = "beacon/mime", path = "src/beacon/mime.cinch" },
   { name = "beacon/static", path = "src/beacon/static.cinch" },
   { name = "beacon/tls", path = "src/beacon/tls.cinch" },
+  { name = "beacon/conn-kernel", path = "src/beacon/conn-kernel.cinch" },
   { name = "beacon/uring", path = "src/beacon/uring.cinch" },
   { name = "main", path = "src/main.cinch" },
 ]

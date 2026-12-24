@@ -1,0 +1,248 @@
+-- Executable sans-I/O connection lifecycle kernel for `beacon/uring.cinch`,
+-- formally verified by Cinch's built-in TLA+-style state-machine model checker.
+--
+-- Single source of truth: `beacon/uring.cinch` calls these exact transition
+-- functions on every `io_uring` accept/recv/send/close event, and
+-- `ConnLifecycleMachine` exhaustively checks the safety invariants over them.
+
+import data/bool
+import data/nat
+import data/option
+
+export ConnStage (..), ConnKernel (..)
+export SendAction (..), SendDoneAction (..), RecvDoneAction (..)
+export conn-accept-allowed, conn-kernel-init, conn-on-accept
+export conn-on-handshake-complete, conn-on-enqueue-send
+export conn-on-send-done, conn-on-recv-done, conn-on-force-close
+
+data ConnStage
+  | StageFree: ConnStage
+  | StageHandshake: ConnStage
+  | StageActive: ConnStage
+  | StageDraining: ConnStage
+  | StageClosed: ConnStage
+
+stage-eq: ConnStage -> ConnStage -> Bool
+stage-eq a b = case (a, b) of
+  (StageFree, StageFree) -> True
+  (StageHandshake, StageHandshake) -> True
+  (StageActive, StageActive) -> True
+  (StageDraining, StageDraining) -> True
+  (StageClosed, StageClosed) -> True
+  _ -> False
+
+data ConnKernel = {
+  ck-stage: ConnStage,
+  ck-recv-inflight: Bool,
+  ck-send-inflight: Bool,
+  ck-tx-queued: Bool,
+  ck-close-issued: Bool,
+  ck-close-count: Nat
+}
+
+data SendAction
+  | SendSubmitNow: SendAction
+  | SendAppendQueue: SendAction
+  | SendIgnore: SendAction
+
+data SendDoneAction
+  | SendDoneSubmitNext: SendDoneAction
+  | SendDoneCloseNow: SendDoneAction
+  | SendDoneIdle: SendDoneAction
+
+data RecvDoneAction
+  | RecvArmNext: RecvDoneAction
+  | RecvDrainThenClose: RecvDoneAction
+  | RecvCloseNow: RecvDoneAction
+
+conn-accept-allowed: Nat -> Nat -> Bool
+conn-accept-allowed active max-conns = active < max-conns
+
+conn-kernel-init: ConnKernel
+conn-kernel-init = ConnKernel
+  { ck-stage = StageFree
+  , ck-recv-inflight = False
+  , ck-send-inflight = False
+  , ck-tx-queued = False
+  , ck-close-issued = False
+  , ck-close-count = 0
+  }
+
+conn-on-accept: Bool -> ConnKernel
+conn-on-accept is-tls = ConnKernel
+  { ck-stage = if is-tls then StageHandshake else StageActive
+  , ck-recv-inflight = True
+  , ck-send-inflight = False
+  , ck-tx-queued = False
+  , ck-close-issued = False
+  , ck-close-count = 0
+  }
+
+conn-on-handshake-complete: ConnKernel -> ConnKernel
+conn-on-handshake-complete ck =
+  if stage-eq ck.ck-stage StageHandshake then
+    ConnKernel { ..ck, ck-stage = StageActive }
+  else
+    ck
+
+-- Enqueue outgoing wire bytes on a connection.
+-- Never submits a second concurrent send SQE, and ignores writes after close.
+conn-on-enqueue-send: ConnKernel -> (SendAction, ConnKernel)
+conn-on-enqueue-send ck =
+  if ck.ck-close-issued || stage-eq ck.ck-stage StageClosed || stage-eq ck.ck-stage StageFree then
+    (SendIgnore, ck)
+  else if ck.ck-send-inflight then
+    (SendAppendQueue, ConnKernel { ..ck, ck-tx-queued = True })
+  else
+    (SendSubmitNow, ConnKernel { ..ck, ck-send-inflight = True, ck-tx-queued = False })
+
+-- Handle completion of the in-flight send SQE.
+-- `has-more` is True when partial active bytes or queued bytes remain to send.
+conn-on-send-done: ConnKernel -> Bool -> (SendDoneAction, ConnKernel)
+conn-on-send-done ck has-more =
+  if not ck.ck-send-inflight || ck.ck-close-issued then
+    (SendDoneIdle, ck)
+  else if has-more then
+    (SendDoneSubmitNext, ConnKernel { ..ck, ck-send-inflight = True, ck-tx-queued = False })
+  else if stage-eq ck.ck-stage StageDraining then
+    (SendDoneCloseNow, ConnKernel
+      { ck-stage = StageClosed
+      , ck-recv-inflight = False
+      , ck-send-inflight = False
+      , ck-tx-queued = False
+      , ck-close-issued = True
+      , ck-close-count = ck.ck-close-count + 1
+      })
+  else
+    (SendDoneIdle, ConnKernel { ..ck, ck-send-inflight = False, ck-tx-queued = False })
+
+-- Handle completion of the in-flight recv SQE after processing its payload.
+-- Never re-arms recv when closing/draining, and waits for in-flight send to drain before closing.
+conn-on-recv-done: ConnKernel -> Bool -> Bool -> (RecvDoneAction, ConnKernel)
+conn-on-recv-done ck peer-ok keep-open =
+  if ck.ck-close-issued || stage-eq ck.ck-stage StageClosed then
+    (RecvCloseNow, ck)
+  else if peer-ok && keep-open && not (stage-eq ck.ck-stage StageDraining) then
+    (RecvArmNext, ConnKernel { ..ck, ck-recv-inflight = True })
+  else if ck.ck-send-inflight then
+    (RecvDrainThenClose, ConnKernel
+      { ..ck
+      , ck-stage = StageDraining
+      , ck-recv-inflight = False
+      })
+  else
+    (RecvCloseNow, ConnKernel
+      { ck-stage = StageClosed
+      , ck-recv-inflight = False
+      , ck-send-inflight = False
+      , ck-tx-queued = False
+      , ck-close-issued = True
+      , ck-close-count = ck.ck-close-count + 1
+      })
+
+-- Force-close on fatal socket/TLS error. Idempotent: returns True only once.
+conn-on-force-close: ConnKernel -> (Bool, ConnKernel)
+conn-on-force-close ck =
+  if ck.ck-close-issued || stage-eq ck.ck-stage StageFree then
+    (False, ck)
+  else
+    (True, ConnKernel
+      { ck-stage = StageClosed
+      , ck-recv-inflight = False
+      , ck-send-inflight = False
+      , ck-tx-queued = False
+      , ck-close-issued = True
+      , ck-close-count = ck.ck-close-count + 1
+      })
+
+-- ---------------------------------------------------------------------------
+-- Formal state-machine model over the exact shipped kernel transitions above.
+-- ---------------------------------------------------------------------------
+
+m-accept-tls: ConnKernel -> Option ConnKernel
+m-accept-tls s =
+  if stage-eq s.ck-stage StageFree then Some (conn-on-accept True) else None
+
+m-accept-plain: ConnKernel -> Option ConnKernel
+m-accept-plain s =
+  if stage-eq s.ck-stage StageFree then Some (conn-on-accept False) else None
+
+m-handshake-done: ConnKernel -> Option ConnKernel
+m-handshake-done s =
+  if stage-eq s.ck-stage StageHandshake then Some (conn-on-handshake-complete s) else None
+
+m-enqueue-send: ConnKernel -> Option ConnKernel
+m-enqueue-send s =
+  if stage-eq s.ck-stage StageHandshake || stage-eq s.ck-stage StageActive then
+    case conn-on-enqueue-send s of
+      (_, s2) -> Some s2
+  else None
+
+m-recv-keep-open: ConnKernel -> Option ConnKernel
+m-recv-keep-open s =
+  if s.ck-recv-inflight then
+    case conn-on-recv-done s True True of
+      (_, s2) -> Some s2
+  else None
+
+m-recv-eof: ConnKernel -> Option ConnKernel
+m-recv-eof s =
+  if s.ck-recv-inflight then
+    case conn-on-recv-done s False False of
+      (_, s2) -> Some s2
+  else None
+
+m-send-done-more: ConnKernel -> Option ConnKernel
+m-send-done-more s =
+  if s.ck-send-inflight && s.ck-tx-queued then
+    case conn-on-send-done s True of
+      (_, s2) -> Some s2
+  else None
+
+m-send-done-empty: ConnKernel -> Option ConnKernel
+m-send-done-empty s =
+  if s.ck-send-inflight && not s.ck-tx-queued then
+    case conn-on-send-done s False of
+      (_, s2) -> Some s2
+  else None
+
+m-force-close: ConnKernel -> Option ConnKernel
+m-force-close s =
+  if not s.ck-close-issued && not (stage-eq s.ck-stage StageFree) then
+    case conn-on-force-close s of
+      (_, s2) -> Some s2
+  else None
+
+m-closed-stutter: ConnKernel -> Option ConnKernel
+m-closed-stutter s =
+  if stage-eq s.ck-stage StageClosed then Some s else None
+
+machine ConnLifecycleMachine
+  state = ConnKernel
+  init = conn-kernel-init
+  actions = [m-accept-tls, m-accept-plain, m-handshake-done, m-enqueue-send, m-recv-keep-open, m-recv-eof, m-send-done-more, m-send-done-empty, m-force-close, m-closed-stutter]
+  max_states = 4096
+
+#[invariant(ConnLifecycleMachine)]
+noDoubleClose: ConnKernel -> Bool
+noDoubleClose = (\s -> s.ck-close-count <= 1)
+
+#[invariant(ConnLifecycleMachine)]
+closedHasNoInflightIo: ConnKernel -> Bool
+closedHasNoInflightIo = (\s -> not (stage-eq s.ck-stage StageClosed) || (not s.ck-recv-inflight && not s.ck-send-inflight && not s.ck-tx-queued))
+
+#[invariant(ConnLifecycleMachine)]
+queuedImpliesSendInflight: ConnKernel -> Bool
+queuedImpliesSendInflight = (\s -> not s.ck-tx-queued || s.ck-send-inflight)
+
+#[invariant(ConnLifecycleMachine)]
+drainingNeverArmsRecv: ConnKernel -> Bool
+drainingNeverArmsRecv = (\s -> not (stage-eq s.ck-stage StageDraining) || not s.ck-recv-inflight)
+
+#[invariant(ConnLifecycleMachine)]
+closeIssuedConsistent: ConnKernel -> Bool
+closeIssuedConsistent = (\s -> s.ck-close-issued == (s.ck-close-count == 1))
+
+#[deadlock-free(ConnLifecycleMachine)]
+connDeadlockFree: ConnKernel -> Bool
+connDeadlockFree = (\s -> True)

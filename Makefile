@@ -18,8 +18,8 @@ debug:
 	$(ENV) $(CINCH) build --opt-level 0 $(ENTRY) -o $(OUT)
 
 check:
-	$(ENV) $(CINCH) check $(ACME_ENTRY)
-	$(ENV) $(CINCH) check $(ENTRY)
+	$(ENV) $(CINCH) check --model-fail-on-capped $(ACME_ENTRY)
+	$(ENV) $(CINCH) check --model-fail-on-capped $(ENTRY)
 
 bench:
 	./bench/h2-vs-caddy.sh

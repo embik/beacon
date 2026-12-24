@@ -2,6 +2,7 @@
 -- `Net.Tls.Fast` TLS 1.3 + ALPN (`h2`, `http/1.1`), and `Net.Http.V2.Conn`.
 
 import beacon/config (StaticConfig)
+import beacon/conn-kernel
 import beacon/log
 import beacon/static (handle-static-parts)
 import crypto/tls (TlsConfig as CryptoTlsConfig, tls-state-negotiated-protocol)
@@ -430,8 +431,7 @@ data ConnSlot = {
   slot-tx-active: Bytes,
   slot-tx-off: Nat,
   slot-tx-queue: Bytes,
-  slot-send-inflight: Bool,
-  slot-closing: Bool
+  slot-kernel: ConnKernel
 }
 
 destroy-phase: ConnPhase -> [IO, MVar] Unit
@@ -457,30 +457,49 @@ arm-recv rx slot = do
 enqueue-send: LinuxReactor -> ConnSlot -> Bytes -> [MVar] ConnSlot
 enqueue-send rx slot wire =
   if bytes-len wire == 0 then slot
-  else if slot.slot-send-inflight then
-    let q = if bytes-len slot.slot-tx-queue == 0 then wire else bytes-concat (Cons slot.slot-tx-queue (Cons wire Nil)) in
-    ConnSlot { ..slot, slot-tx-queue = q }
-  else do
-    let addr = wrapping-i64-to-u64 (bytes-data wire)
-    let len = nat-to-u32-clamped (bytes-len wire)
-    let _ = hold-bytes wire ()
-    _ <- linux-sqe-prep-send rx slot.slot-fd addr len 0 (make-token tok-send slot.slot-fd.fd-raw)
-    ConnSlot { ..slot, slot-tx-active = wire, slot-tx-off = 0, slot-send-inflight = True }
+  else case conn-on-enqueue-send slot.slot-kernel of
+    (SendIgnore, _) -> slot
+    (SendAppendQueue, ck2) ->
+      let q = if bytes-len slot.slot-tx-queue == 0 then wire else bytes-concat (Cons slot.slot-tx-queue (Cons wire Nil)) in
+      ConnSlot { ..slot, slot-tx-queue = q, slot-kernel = ck2 }
+    (SendSubmitNow, ck2) -> do
+      let addr = wrapping-i64-to-u64 (bytes-data wire)
+      let len = nat-to-u32-clamped (bytes-len wire)
+      let _ = hold-bytes wire ()
+      _ <- linux-sqe-prep-send rx slot.slot-fd addr len 0 (make-token tok-send slot.slot-fd.fd-raw)
+      ConnSlot { ..slot, slot-tx-active = wire, slot-tx-off = 0, slot-kernel = ck2 }
 
-close-slot: LinuxReactor -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
-close-slot rx conns key slot = do
+close-slot-now: LinuxReactor -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
+close-slot-now rx conns key slot = do
   let fd = slot.slot-fd
   let fd-raw = fd.fd-raw
   destroy-phase slot.slot-phase
   _ <- linux-sqe-prep-close rx fd (make-token tok-close fd-raw)
   hash-map-delete-nat key conns
 
+force-close-slot: LinuxReactor -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
+force-close-slot rx conns key slot = case conn-on-force-close slot.slot-kernel of
+  (False, _) -> hash-map-delete-nat key conns
+  (True, _) -> close-slot-now rx conns key slot
+
+finish-recv-slot: LinuxReactor -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> Bool -> Bool -> [IO, MVar] (HashMap Nat ConnSlot)
+finish-recv-slot rx conns key slot peer-ok keep-open =
+  case conn-on-recv-done slot.slot-kernel peer-ok keep-open of
+    (RecvArmNext, ck2) -> do
+      let s2 = ConnSlot { ..slot, slot-kernel = ck2 }
+      arm-recv rx s2
+      hash-map-insert-nat key s2 conns
+    (RecvDrainThenClose, ck2) ->
+      hash-map-insert-nat key (ConnSlot { ..slot, slot-kernel = ck2 }) conns
+    (RecvCloseNow, _) ->
+      close-slot-now rx conns key slot
+
 -- ---------------------------------------------------------------------------
 -- CQE handlers: accept, recv, send, close.
 -- ---------------------------------------------------------------------------
 
-make-slot: Fd -> ConnPhase -> ConnSlot
-make-slot fd ph = ConnSlot
+make-slot: Fd -> ConnPhase -> Bool -> ConnSlot
+make-slot fd ph is-tls = ConnSlot
   { slot-fd = fd
   , slot-phase = ph
   , slot-rx-buf = bytes-new 16384
@@ -488,19 +507,18 @@ make-slot fd ph = ConnSlot
   , slot-tx-active = bytes-new 0
   , slot-tx-off = 0
   , slot-tx-queue = bytes-new 0
-  , slot-send-inflight = False
-  , slot-closing = False
+  , slot-kernel = conn-on-accept is-tls
   }
 
 handle-accept: LinuxReactor -> Option CryptoTlsConfig -> Nat -> HashMap Nat ConnSlot -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
 handle-accept rx tls-opt max-conns conns fd-raw =
   if lt-i32 fd-raw 0 then conns
-  else if hash-map-size conns >= max-conns then do
+  else if not (conn-accept-allowed (hash-map-size conns) max-conns) then do
     _ <- linux-sqe-prep-close rx (Fd fd-raw) (make-token tok-close fd-raw)
     conns
   else case tls-opt of
     None -> do
-      let slot = make-slot (Fd fd-raw) (PhasePlain (bytes-new 0))
+      let slot = make-slot (Fd fd-raw) (PhasePlain (bytes-new 0)) False
       arm-recv rx slot
       hash-map-insert-nat (i32-to-nat fd-raw) slot conns
     Some tls-cfg -> do
@@ -510,7 +528,7 @@ handle-accept rx tls-opt max-conns conns fd-raw =
           _ <- linux-sqe-prep-close rx (Fd fd-raw) (make-token tok-close fd-raw)
           conns
         Ok hs -> do
-          let slot = make-slot (Fd fd-raw) (PhaseHandshake hs)
+          let slot = make-slot (Fd fd-raw) (PhaseHandshake hs) True
           arm-recv rx slot
           hash-map-insert-nat (i32-to-nat fd-raw) slot conns
 
@@ -519,14 +537,9 @@ handle-recv-h2 rx st-cfg tx-scratch tx-cap conns key slot fast h2 h2-rx incoming
   let tls-buf = if bytes-len slot.slot-tls-in == 0 then incoming else bytes-concat (Cons slot.slot-tls-in (Cons incoming Nil))
   (ok, peer-closed, plain, tls-rem) <- decrypt-tls-records fast tls-buf
   if not ok then
-    close-slot rx conns key slot
+    force-close-slot rx conns key slot
     else if bytes-len plain == 0 then
-      if peer-closed then
-        close-slot rx conns key slot
-        else do
-          let s1 = ConnSlot { ..slot, slot-tls-in = tls-rem }
-          arm-recv rx s1
-          hash-map-insert-nat key s1 conns
+      finish-recv-slot rx conns key (ConnSlot { ..slot, slot-tls-in = tls-rem }) (not peer-closed) True
     else do
       let rx-comb = if bytes-len h2-rx == 0 then plain else bytes-concat (Cons h2-rx (Cons plain Nil))
       (keep-open, h2-rem, out-plain) <- step-h2-plain st-cfg h2 rx-comb 0 (nat-to-u32-clamped (bytes-len rx-comb)) tx-scratch 0 tx-cap Nil
@@ -535,28 +548,18 @@ handle-recv-h2 rx st-cfg tx-scratch tx-cap conns key slot fast h2 h2-rx incoming
             { ..slot
             , slot-phase = PhaseH2 fast h2 h2-rem
             , slot-tls-in = tls-rem
-            , slot-closing = not keep-open || peer-closed
             }
       s2 <- enqueue-send rx s1 out-wire
-      if s2.slot-closing && not s2.slot-send-inflight then
-        close-slot rx conns key s2
-        else do
-          if not s2.slot-closing then arm-recv rx s2 else ()
-          hash-map-insert-nat key s2 conns
+      finish-recv-slot rx conns key s2 (not peer-closed) keep-open
 
 handle-recv-h1: LinuxReactor -> StaticConfig -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> TlsFastConn -> Bytes -> Bytes -> [IO, MVar] (HashMap Nat ConnSlot)
 handle-recv-h1 rx st-cfg conns key slot fast h1-rx incoming = do
   let tls-buf = if bytes-len slot.slot-tls-in == 0 then incoming else bytes-concat (Cons slot.slot-tls-in (Cons incoming Nil))
   (ok, peer-closed, plain, tls-rem) <- decrypt-tls-records fast tls-buf
   if not ok then
-    close-slot rx conns key slot
+    force-close-slot rx conns key slot
     else if bytes-len plain == 0 then
-      if peer-closed then
-        close-slot rx conns key slot
-        else do
-          let s1 = ConnSlot { ..slot, slot-tls-in = tls-rem }
-          arm-recv rx s1
-          hash-map-insert-nat key s1 conns
+      finish-recv-slot rx conns key (ConnSlot { ..slot, slot-tls-in = tls-rem }) (not peer-closed) True
     else do
       let rx-comb = if bytes-len h1-rx == 0 then plain else bytes-concat (Cons h1-rx (Cons plain Nil))
       (keep-open, h1-rem, out-plain) <- step-h1-plain st-cfg True rx-comb Nil
@@ -565,14 +568,9 @@ handle-recv-h1 rx st-cfg conns key slot fast h1-rx incoming = do
             { ..slot
             , slot-phase = PhaseH1 fast h1-rem
             , slot-tls-in = tls-rem
-            , slot-closing = not keep-open || peer-closed
             }
       s2 <- enqueue-send rx s1 out-wire
-      if s2.slot-closing && not s2.slot-send-inflight then
-        close-slot rx conns key s2
-        else do
-          if not s2.slot-closing then arm-recv rx s2 else ()
-          hash-map-insert-nat key s2 conns
+      finish-recv-slot rx conns key s2 (not peer-closed) keep-open
 
 handle-recv: LinuxReactor -> StaticConfig -> Bytes -> U32 -> HashMap Nat ConnSlot -> I32 -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
 handle-recv rx st-cfg tx-scratch tx-cap conns fd-raw res =
@@ -581,59 +579,51 @@ handle-recv rx st-cfg tx-scratch tx-cap conns fd-raw res =
     None -> conns
     Some slot ->
       if le-i32 res 0 then
-        close-slot rx conns key slot
+        force-close-slot rx conns key slot
       else do
         let incoming = slice-bytes slot.slot-rx-buf 0 (i32-to-nat res)
         case slot.slot-phase of
           PhasePlain h1-rx -> do
             let rx-comb = if bytes-len h1-rx == 0 then incoming else bytes-concat (Cons h1-rx (Cons incoming Nil))
             (keep-open, h1-rem, out-wire) <- step-h1-plain st-cfg False rx-comb Nil
-            let s1 = ConnSlot { ..slot, slot-phase = PhasePlain h1-rem, slot-closing = not keep-open }
+            let s1 = ConnSlot { ..slot, slot-phase = PhasePlain h1-rem }
             s2 <- enqueue-send rx s1 out-wire
-            if s2.slot-closing && not s2.slot-send-inflight then
-              close-slot rx conns key s2
-              else do
-                if not s2.slot-closing then arm-recv rx s2 else ()
-                hash-map-insert-nat key s2 conns
+            finish-recv-slot rx conns key s2 True keep-open
           PhaseHandshake hs -> case tls-fast-server-feed hs incoming of
-            Err _ -> close-slot rx conns key slot
+            Err _ -> force-close-slot rx conns key slot
             Ok (hs2, out-wire, app-data, _) -> do
               s1 <- enqueue-send rx (ConnSlot { ..slot, slot-phase = PhaseHandshake hs2 }) out-wire
               if tls-fast-server-handshake-complete hs2 then do
                   let alpn = tls-state-negotiated-protocol (tls-fast-server-state hs2)
                   fast <- tls-fast-server-handoff hs2
+                  let ck-active = conn-on-handshake-complete s1.slot-kernel
                   if alpn == "h2" then do
                       h2 <- h2-conn-new h2-role-server 128
                       pos <- h2-conn-write-initial-settings h2 (bytes-data tx-scratch) 0 tx-cap
                       let _ = hold-bytes tx-scratch pos
                       let settings-plain = slice-bytes tx-scratch 0 (u32-to-nat pos)
                       settings-wire <- seal-tls-records fast settings-plain
-                      s2 <- enqueue-send rx (ConnSlot { ..s1, slot-phase = PhaseH2 fast h2 (bytes-new 0) }) settings-wire
+                      s2 <- enqueue-send rx (ConnSlot { ..s1, slot-phase = PhaseH2 fast h2 (bytes-new 0), slot-kernel = ck-active }) settings-wire
                       if bytes-len app-data > 0 then do
                           (keep-open, h2-rem, out-plain) <- step-h2-plain st-cfg h2 app-data 0 (nat-to-u32-clamped (bytes-len app-data)) tx-scratch 0 tx-cap Nil
                           resp-wire <- seal-tls-records fast out-plain
-                          let s3 = ConnSlot { ..s2, slot-phase = PhaseH2 fast h2 h2-rem, slot-closing = not keep-open }
+                          let s3 = ConnSlot { ..s2, slot-phase = PhaseH2 fast h2 h2-rem }
                           s4 <- enqueue-send rx s3 resp-wire
-                          if not s4.slot-closing then arm-recv rx s4 else ()
-                          hash-map-insert-nat key s4 conns
-                        else do
-                          arm-recv rx s2
-                          hash-map-insert-nat key s2 conns
+                          finish-recv-slot rx conns key s4 True keep-open
+                        else
+                          finish-recv-slot rx conns key s2 True True
                     else do
-                      let s2 = ConnSlot { ..s1, slot-phase = PhaseH1 fast (bytes-new 0) }
+                      let s2 = ConnSlot { ..s1, slot-phase = PhaseH1 fast (bytes-new 0), slot-kernel = ck-active }
                       if bytes-len app-data > 0 then do
                           (keep-open, h1-rem, out-plain) <- step-h1-plain st-cfg True app-data Nil
                           resp-wire <- seal-tls-records fast out-plain
-                          let s3 = ConnSlot { ..s2, slot-phase = PhaseH1 fast h1-rem, slot-closing = not keep-open }
+                          let s3 = ConnSlot { ..s2, slot-phase = PhaseH1 fast h1-rem }
                           s4 <- enqueue-send rx s3 resp-wire
-                          if not s4.slot-closing then arm-recv rx s4 else ()
-                          hash-map-insert-nat key s4 conns
-                        else do
-                          arm-recv rx s2
-                          hash-map-insert-nat key s2 conns
-                else do
-                  arm-recv rx s1
-                  hash-map-insert-nat key s1 conns
+                          finish-recv-slot rx conns key s4 True keep-open
+                        else
+                          finish-recv-slot rx conns key s2 True True
+                else
+                  finish-recv-slot rx conns key s1 True True
           PhaseH2 fast h2 h2-rx ->
             handle-recv-h2 rx st-cfg tx-scratch tx-cap conns key slot fast h2 h2-rx incoming
           PhaseH1 fast h1-rx ->
@@ -646,27 +636,31 @@ handle-send rx conns fd-raw res =
     None -> conns
     Some slot ->
       if le-i32 res 0 then
-        close-slot rx conns key slot
+        force-close-slot rx conns key slot
       else
         let new-off = slot.slot-tx-off + i32-to-nat res in
         let active-len = bytes-len slot.slot-tx-active in
-        if new-off < active-len then do
-          let rem = active-len - new-off
-          let addr = wrapping-i64-to-u64 (wrapping-add-i64 (bytes-data slot.slot-tx-active) (wrapping-u64-to-i64 (nat-to-u64-clamped new-off)))
-          let _ = hold-bytes slot.slot-tx-active ()
-          _ <- linux-sqe-prep-send rx slot.slot-fd addr (nat-to-u32-clamped rem) 0 (make-token tok-send fd-raw)
-          hash-map-insert-nat key (ConnSlot { ..slot, slot-tx-off = new-off }) conns
-        else if bytes-len slot.slot-tx-queue > 0 then do
-          let next-buf = slot.slot-tx-queue
-          let addr = wrapping-i64-to-u64 (bytes-data next-buf)
-          let len = nat-to-u32-clamped (bytes-len next-buf)
-          let _ = hold-bytes next-buf ()
-          _ <- linux-sqe-prep-send rx slot.slot-fd addr len 0 (make-token tok-send fd-raw)
-          hash-map-insert-nat key (ConnSlot { ..slot, slot-tx-active = next-buf, slot-tx-off = 0, slot-tx-queue = bytes-new 0, slot-send-inflight = True }) conns
-        else if slot.slot-closing then
-          close-slot rx conns key slot
-        else
-          hash-map-insert-nat key (ConnSlot { ..slot, slot-tx-active = bytes-new 0, slot-tx-off = 0, slot-send-inflight = False }) conns
+        let has-partial = new-off < active-len in
+        let has-queued = bytes-len slot.slot-tx-queue > 0 in
+        case conn-on-send-done slot.slot-kernel (has-partial || has-queued) of
+          (SendDoneSubmitNext, ck2) ->
+            if new-off < active-len then do
+              let rem = active-len - new-off
+              let addr = wrapping-i64-to-u64 (wrapping-add-i64 (bytes-data slot.slot-tx-active) (wrapping-u64-to-i64 (nat-to-u64-clamped new-off)))
+              let _ = hold-bytes slot.slot-tx-active ()
+              _ <- linux-sqe-prep-send rx slot.slot-fd addr (nat-to-u32-clamped rem) 0 (make-token tok-send fd-raw)
+              hash-map-insert-nat key (ConnSlot { ..slot, slot-tx-off = new-off, slot-kernel = ck2 }) conns
+            else do
+              let next-buf = slot.slot-tx-queue
+              let addr = wrapping-i64-to-u64 (bytes-data next-buf)
+              let len = nat-to-u32-clamped (bytes-len next-buf)
+              let _ = hold-bytes next-buf ()
+              _ <- linux-sqe-prep-send rx slot.slot-fd addr len 0 (make-token tok-send fd-raw)
+              hash-map-insert-nat key (ConnSlot { ..slot, slot-tx-active = next-buf, slot-tx-off = 0, slot-tx-queue = bytes-new 0, slot-kernel = ck2 }) conns
+          (SendDoneCloseNow, _) ->
+            close-slot-now rx conns key slot
+          (SendDoneIdle, ck2) ->
+            hash-map-insert-nat key (ConnSlot { ..slot, slot-tx-active = bytes-new 0, slot-tx-off = 0, slot-kernel = ck2 }) conns
 
 -- ---------------------------------------------------------------------------
 -- Worker event loop & multi-worker fork launcher.
