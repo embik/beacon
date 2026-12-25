@@ -434,6 +434,12 @@ step-h2-tls st-cfg mclock fast h2 rx-buf rx-off rx-len tx-buf tx-pos tx-cap out-
             step-h2-tls st-cfg mclock fast h2 rx-buf next-off rx-len tx-buf fr.fr-tx-pos tx-cap out-acc log-acc pending
 
 -- Process HTTP/1.1 requests in plaintext buffer.
+h1-close-error: Nat -> String -> Bytes
+h1-close-error code msg =
+  let r0 = http/response-error code msg in
+  let r1 = http/resp-with-header r0 "Connection" "close" in
+  http/render-response-for http/method-get r1
+
 #[diverges]
 step-h1-plain: ServerConfig -> StaticConfig -> Option CoarseClockCache -> Bool -> Nat -> Bytes -> List Bytes -> List String -> [IO, MVar] (Bool, Nat, Bytes, Bytes)
 step-h1-plain srv-cfg st-cfg mclock is-tls req-count buf out-acc log-acc =
@@ -446,22 +452,29 @@ step-h1-plain srv-cfg st-cfg mclock is-tls req-count buf out-acc log-acc =
     (True, req-count, bytes/new 0, out)
   else if bytes/len buf > max-rx-buf-bytes srv-cfg then do
     log-write-batch (reverse-list log-acc Nil)
-    (False, req-count, bytes/new 0, bytes/new 0)
+    let wire = h1-close-error http/status-request-entity-too-large "413 content too large"
+    (False, req-count, bytes/new 0, bytes-build/concat (reverse-list (Cons wire out-acc) Nil))
   else case http/parse-request-limit srv-cfg.max-header-bytes srv-cfg.max-body-bytes buf of
-    Ok (req, used) -> do
-      (resp0, log-line) <- handle-static-parts st-cfg mclock is-tls (http/req-method req) (http/req-path req) (http/req-header req "If-None-Match")
-      let logs2 = Cons log-line log-acc
-      let next-count = req-count + 1
-      -- Close after this response if client requested close, keep_alive is off, or request cap reached.
-      let hit-cap = srv-cfg.max-requests-per-conn > 0 && next-count >= srv-cfg.max-requests-per-conn
-      let closing = http/req-close req || not srv-cfg.keep-alive || hit-cap
-      let resp1 = if closing then http/resp-with-header resp0 "Connection" "close" else resp0
-      let wire = http/render-response-for (http/req-method req) resp1
-      if closing then do
-          log-write-batch (reverse-list logs2 Nil)
-          (False, next-count, bytes/new 0, bytes-build/concat (reverse-list (Cons wire out-acc) Nil))
-        else
-          step-h1-plain srv-cfg st-cfg mclock is-tls next-count (slice-bytes buf used (bytes/len buf)) (Cons wire out-acc) logs2
+    Ok (req, used) ->
+      -- RFC 9112 §3.2: HTTP/1.1 requests MUST include a non-empty Host header.
+      if http/req-proto-major req == 1 && http/req-proto-minor req == 1 && string/byte-length (http/req-host req) == 0 then do
+          log-write-batch (reverse-list (Cons "BAD_H1 -> 400\n" log-acc) Nil)
+          let wire = h1-close-error http/status-bad-request "400 missing host header"
+          (False, req-count, bytes/new 0, bytes-build/concat (reverse-list (Cons wire out-acc) Nil))
+        else do
+          (resp0, log-line) <- handle-static-parts st-cfg mclock is-tls (http/req-method req) (http/req-path req) (http/req-header req "If-None-Match")
+          let logs2 = Cons log-line log-acc
+          let next-count = req-count + 1
+          -- Close after this response if client requested close, keep_alive is off, or request cap reached.
+          let hit-cap = srv-cfg.max-requests-per-conn > 0 && next-count >= srv-cfg.max-requests-per-conn
+          let closing = http/req-close req || not srv-cfg.keep-alive || hit-cap
+          let resp1 = if closing then http/resp-with-header resp0 "Connection" "close" else resp0
+          let wire = http/render-response-for (http/req-method req) resp1
+          if closing then do
+              log-write-batch (reverse-list logs2 Nil)
+              (False, next-count, bytes/new 0, bytes-build/concat (reverse-list (Cons wire out-acc) Nil))
+            else
+              step-h1-plain srv-cfg st-cfg mclock is-tls next-count (slice-bytes buf used (bytes/len buf)) (Cons wire out-acc) logs2
     Err http/ProtoIncomplete -> do
       log-write-batch (reverse-list log-acc Nil)
       let out = case out-acc of
@@ -469,9 +482,14 @@ step-h1-plain srv-cfg st-cfg mclock is-tls req-count buf out-acc log-acc =
             Cons single Nil -> single
             _ -> bytes-build/concat (reverse-list out-acc Nil)
       (True, req-count, buf, out)
+    Err (http/ProtoTooLarge _) -> do
+      log-write-batch (reverse-list log-acc Nil)
+      let wire = h1-close-error http/status-request-entity-too-large "413 content too large"
+      (False, req-count, bytes/new 0, bytes-build/concat (reverse-list (Cons wire out-acc) Nil))
     Err _ -> do
       log-write-batch (reverse-list log-acc Nil)
-      (False, req-count, bytes/new 0, bytes/new 0)
+      let wire = h1-close-error http/status-bad-request "400 bad request"
+      (False, req-count, bytes/new 0, bytes-build/concat (reverse-list (Cons wire out-acc) Nil))
 
 -- ---------------------------------------------------------------------------
 -- Per-connection state stored in each worker's HashMap.
