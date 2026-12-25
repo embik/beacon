@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Repeatable, physically isolated HTTP/2 + TLS 1.3 static file benchmark: beacon vs Caddy.
+# Repeatable, physically isolated, interleaved HTTP/2 + TLS 1.3 static benchmark.
+# Runs interleaved rounds across servers and reports median [min..max] to reduce
+# laptop turbo-boost/thermal bias and outlier skew.
 # Requires: cinch-seed (or CINCH_BIN), h2load, openssl, python3, taskset, curl.
 
 set -euo pipefail
@@ -15,8 +17,10 @@ SERVER_CPUS="${SERVER_CPUS:-0,1,8,9}"
 CLIENT_CPUS="${CLIENT_CPUS:-2-7,10-15}"
 SERVER_THREADS="${SERVER_THREADS:-4}"
 CLIENT_THREADS="${CLIENT_THREADS:-4}"
+RUNS="${RUNS:-5}"
 DURATION="${DURATION:-5}"
 WARMUP="${WARMUP:-1}"
+COOLDOWN="${COOLDOWN:-2}"
 BEACON_PORT="${BEACON_PORT:-19443}"
 CADDY_PORT="${CADDY_PORT:-19444}"
 NGINX_PORT="${NGINX_PORT:-19445}"
@@ -149,6 +153,9 @@ http {
 }
 EOF
 
+RESULTS_CSV="$BENCH_DIR/results.csv"
+echo "round,server,scenario,rps,failed,rss_kb" > "$RESULTS_CSV"
+
 verify_flow_control() {
   local label="$1" url="$2"
   local out failed
@@ -160,14 +167,13 @@ verify_flow_control() {
   fi
 }
 
-run_h2load_dur() {
-  local url="$1" conns="$2" streams="$3"
-  local out rps bw failed
+run_h2load_csv() {
+  local round="$1" label="$2" scenario="$3" url="$4" conns="$5" streams="$6"
+  local out rps failed
   out="$(taskset -c "$CLIENT_CPUS" h2load -D "$DURATION" --warm-up-time="$WARMUP" -c "$conns" -m "$streams" -t "$CLIENT_THREADS" "$url" 2>&1)"
   rps="$(awk '/finished in/{gsub(/,/,""); print $4}' <<<"$out")"
-  bw="$(awk '/finished in/{print $6}' <<<"$out")"
   failed="$(awk '/requests:/{print $10}' <<<"$out")"
-  printf "%s req/s (%s, failed=%s)" "${rps:-err}" "${bw:-?}" "${failed:-?}"
+  printf '"%s","%s","%s",%s,%s,0\n' "$round" "$label" "$scenario" "${rps:-0}" "${failed:-1}" >> "$RESULTS_CSV"
 }
 
 sum_rss_kb() {
@@ -179,38 +185,94 @@ sum_rss_kb() {
     v="$(awk '/VmHWM/{print $2}' "/proc/$p/status" 2>/dev/null || echo 0)"
     total=$((total + v))
   done
-  echo "${total} kB"
+  echo "$total"
 }
 
-bench_server() {
-  local label="$1" port="$2"
-  shift 2
+bench_round() {
+  local round="$1" label="$2" port="$3" check_fc="$4"
+  shift 4
   taskset -c "$SERVER_CPUS" "$@" >/dev/null 2>&1 &
   SERVER_PID=$!
   sleep 1
-  verify_flow_control "$label" "https://127.0.0.1:${port}/100k.js"
-  local r1 r10 r100 rss
-  r1="$(run_h2load_dur "https://127.0.0.1:${port}/1k.json" 64 16)"
-  r10="$(run_h2load_dur "https://127.0.0.1:${port}/10k.html" 32 16)"
-  r100="$(run_h2load_dur "https://127.0.0.1:${port}/100k.js" 16 16)"
+  if [[ "$check_fc" == "1" ]]; then
+    verify_flow_control "$label" "https://127.0.0.1:${port}/100k.js"
+  fi
+  run_h2load_csv "$round" "$label" "1k"   "https://127.0.0.1:${port}/1k.json"  64 16
+  run_h2load_csv "$round" "$label" "10k"  "https://127.0.0.1:${port}/10k.html" 32 16
+  run_h2load_csv "$round" "$label" "100k" "https://127.0.0.1:${port}/100k.js"  16 16
+  local rss
   rss="$(sum_rss_kb "$SERVER_PID")"
+  printf '"%s","%s","rss",0,0,%s\n' "$round" "$label" "$rss" >> "$RESULTS_CSV"
   pkill -TERM -P "$SERVER_PID" 2>/dev/null || true
   kill "$SERVER_PID" 2>/dev/null || true
   wait "$SERVER_PID" 2>/dev/null || true
   SERVER_PID=""
-  printf "| %s | %s | %s | %s | %s |\n" "$label" "$r1" "$r10" "$r100" "$rss"
+  sleep "$COOLDOWN"
 }
 
-echo
-echo "HTTP/2 + TLS 1.3 Sustained Benchmark (${DURATION}s + ${WARMUP}s warmup, server CPUs: $SERVER_CPUS, client CPUs: $CLIENT_CPUS, h2load -t $CLIENT_THREADS)"
-echo
-echo "| Server | 1k (c=64,m=16) | 10k (c=32,m=16) | 100k (c=16,m=16) | Total Peak RSS |"
-echo "| --- | --- | --- | --- | --- |"
-bench_server "beacon (${SERVER_THREADS}w, uring)" "$BEACON_PORT" "$BENCH_DIR/beacon" --config "$BENCH_DIR/beacon.toml"
-bench_server "caddy v${CADDY_VERSION} (P=${SERVER_THREADS})" "$CADDY_PORT" env "GOMAXPROCS=$SERVER_THREADS" "$CADDY_BIN" run --config "$BENCH_DIR/Caddyfile" --adapter caddyfile
+BEACON_LABEL="beacon (${SERVER_THREADS}w, uring)"
+CADDY_LABEL="caddy v${CADDY_VERSION} (P=${SERVER_THREADS})"
+NGINX_LABEL=""
 if [[ -n "$NGINX_BIN" && -x "$NGINX_BIN" ]]; then
   NGINX_VER="$("$NGINX_BIN" -v 2>&1 | sed 's/.*nginx\///')"
-  bench_server "nginx ${NGINX_VER} (${SERVER_THREADS}w)" "$NGINX_PORT" "$NGINX_BIN" -p "$BENCH_DIR/nginx" -c "$BENCH_DIR/nginx/nginx.conf"
-else
-  echo "| nginx | skipped (install www-servers/nginx or set NGINX_BIN) | - | - | - |"
+  NGINX_LABEL="nginx ${NGINX_VER} (${SERVER_THREADS}w)"
 fi
+
+for ((r = 1; r <= RUNS; r++)); do
+  echo "Round ${r}/${RUNS}..." >&2
+  fc="$([[ "$r" -eq 1 ]] && echo 1 || echo 0)"
+  bench_round "$r" "$BEACON_LABEL" "$BEACON_PORT" "$fc" \
+    "$BENCH_DIR/beacon" --config "$BENCH_DIR/beacon.toml"
+  bench_round "$r" "$CADDY_LABEL" "$CADDY_PORT" "$fc" \
+    env "GOMAXPROCS=$SERVER_THREADS" "$CADDY_BIN" run --config "$BENCH_DIR/Caddyfile" --adapter caddyfile
+  if [[ -n "$NGINX_LABEL" ]]; then
+    bench_round "$r" "$NGINX_LABEL" "$NGINX_PORT" "$fc" \
+      "$NGINX_BIN" -p "$BENCH_DIR/nginx" -c "$BENCH_DIR/nginx/nginx.conf"
+  fi
+done
+
+GOV="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
+echo
+echo "HTTP/2 + TLS 1.3 Interleaved Benchmark (runs: ${RUNS}, ${DURATION}s + ${WARMUP}s warmup, cooldown: ${COOLDOWN}s, governor: ${GOV})"
+echo "Server CPUs: ${SERVER_CPUS} | Client CPUs: ${CLIENT_CPUS} | h2load -t ${CLIENT_THREADS}"
+echo
+
+python3 - "$RESULTS_CSV" "$NGINX_LABEL" <<'PY'
+import csv, statistics, sys
+from collections import defaultdict
+
+csv_path, nginx_label = sys.argv[1], sys.argv[2]
+rps_map = defaultdict(list)
+fail_map = defaultdict(int)
+rss_map = defaultdict(list)
+servers = []
+
+with open(csv_path) as f:
+    for row in csv.DictReader(f):
+        srv = row["server"]
+        if srv not in servers:
+            servers.append(srv)
+        sc = row["scenario"]
+        if sc == "rss":
+            rss_map[srv].append(int(row["rss_kb"]))
+        else:
+            rps_map[(srv, sc)].append(float(row["rps"]))
+            fail_map[(srv, sc)] += int(row["failed"])
+
+def fmt_rps(vals, fails):
+    med = statistics.median(vals)
+    lo, hi = min(vals), max(vals)
+    suffix = f", failed={fails}" if fails else ""
+    return f"{med:,.0f} [{lo:,.0f}..{hi:,.0f}]{suffix}"
+
+print("| Server | 1k (c=64,m=16) req/s | 10k (c=32,m=16) req/s | 100k (c=16,m=16) req/s | Peak RSS (median) |")
+print("| --- | --- | --- | --- | --- |")
+for srv in servers:
+    c1 = fmt_rps(rps_map[(srv, "1k")], fail_map[(srv, "1k")])
+    c10 = fmt_rps(rps_map[(srv, "10k")], fail_map[(srv, "10k")])
+    c100 = fmt_rps(rps_map[(srv, "100k")], fail_map[(srv, "100k")])
+    rss_med = statistics.median(rss_map[srv]) / 1024.0
+    print(f"| {srv} | {c1} | {c10} | {c100} | {rss_med:.1f} MB |")
+if not nginx_label:
+    print("| nginx | skipped (install www-servers/nginx or set NGINX_BIN) | - | - | - |")
+PY
