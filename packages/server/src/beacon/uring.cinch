@@ -305,7 +305,9 @@ h2-send-response-full h2 sid resp tx-buf tx-pos tx-cap pending = do
   p1 <- hpack-write-pair enc (string/to-bytes ":status") status-bs tx-buf r-sz.hw-next-pos tx-cap
   p2 <- hpack-write-header-list enc (http/header-to-pairs (http/resp-headers resp)) tx-buf p1 tx-cap
   p3 <- if http/resp-status resp == http/status-not-modified then p2
-    else hpack-write-pair enc (string/to-bytes "content-length") (string/to-bytes (string/from-nat body-len)) tx-buf p2 tx-cap
+    else case http/resp-header resp "Content-Length" of
+      Some _ -> p2
+      None -> hpack-write-pair enc (string/to-bytes "content-length") (string/to-bytes (string/from-nat body-len)) tx-buf p2 tx-cap
   let hblock-len = wrapping-sub-u32 p3 hdr-payload-pos
   let hflags = if body-len == 0 then bit-or-u8 h2-frame/flag-end-headers h2-frame/flag-end-stream else h2-frame/flag-end-headers
   let hdr-addr = wrapping-add-i64 (bytes/bytes-data tx-buf) (u32-to-i64 hdr-payload-pos)

@@ -114,6 +114,15 @@ serve-stat cfg mclock is-tls req-path target st head-only inm = do
         let r2 = http/resp-with-header r1 "Last-Modified" last-mod in
         let r3 = http/resp-with-header r2 "Cache-Control" cc in
         apply-security-headers is-tls r3
+        else if head-only then
+          -- RFC 9110 §9.3.2: HEAD returns the same Content-Length as GET without reading/sending the body.
+          let ct = content-type-for-path (path/to-string target) in
+          let r0 = http/response-bytes http/status-ok ct (bytes/new 0) in
+          let r1 = http/resp-with-header r0 "Content-Length" (string/from-u64 size) in
+          let r2 = http/resp-with-header r1 "ETag" etag in
+          let r3 = http/resp-with-header r2 "Last-Modified" last-mod in
+          let r4 = http/resp-with-header r3 "Cache-Control" cc in
+          apply-security-headers is-tls r4
         else do
           read-res <- fs/read target
           case read-res of
@@ -122,8 +131,7 @@ serve-stat cfg mclock is-tls req-path target st head-only inm = do
             Err _ -> apply-security-headers is-tls (http/response-error http/status-internal-server-error "500 internal server error")
             Ok body ->
               let ct = content-type-for-path (path/to-string target) in
-              let payload = if head-only then bytes/new 0 else body in
-              let r0 = http/response-bytes http/status-ok ct payload in
+              let r0 = http/response-bytes http/status-ok ct body in
               let r1 = http/resp-with-header r0 "ETag" etag in
               let r2 = http/resp-with-header r1 "Last-Modified" last-mod in
               let r3 = http/resp-with-header r2 "Cache-Control" cc in
