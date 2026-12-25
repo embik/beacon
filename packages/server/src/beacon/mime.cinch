@@ -1,4 +1,5 @@
--- MIME Content-Type resolution for static files using `Text.Mime`.
+-- MIME Content-Type resolution for static files with a fast path for common
+-- web extensions and fallback to `Text.Mime`.
 
 import data/bytes as bytes
 import data/option (Option, Some, None)
@@ -11,9 +12,21 @@ export content-type-for-path
 default-content-type: String
 default-content-type = "application/octet-stream"
 
-font-mime-for-ext: String -> Option String
-font-mime-for-ext ext =
-  if ext == ".woff2" || ext == ".WOFF2" then Some "font/woff2"
+fast-mime-for-ext: String -> Option String
+fast-mime-for-ext ext =
+  if ext == ".html" || ext == ".htm" then Some "text/html; charset=utf-8"
+  else if ext == ".css" then Some "text/css; charset=utf-8"
+  else if ext == ".js" || ext == ".mjs" then Some "text/javascript; charset=utf-8"
+  else if ext == ".json" then Some "application/json"
+  else if ext == ".svg" then Some "image/svg+xml"
+  else if ext == ".png" then Some "image/png"
+  else if ext == ".jpg" || ext == ".jpeg" then Some "image/jpeg"
+  else if ext == ".webp" then Some "image/webp"
+  else if ext == ".ico" then Some "image/vnd.microsoft.icon"
+  else if ext == ".txt" then Some "text/plain; charset=utf-8"
+  else if ext == ".xml" then Some "text/xml; charset=utf-8"
+  else if ext == ".wasm" then Some "application/wasm"
+  else if ext == ".woff2" || ext == ".WOFF2" then Some "font/woff2"
   else if ext == ".woff" || ext == ".WOFF" then Some "font/woff"
   else if ext == ".ttf" || ext == ".TTF" then Some "font/ttf"
   else if ext == ".otf" || ext == ".OTF" then Some "font/otf"
@@ -26,7 +39,7 @@ content-type-for-path file-path =
   if string/byte-length ext == 0 then
     default-content-type
   else
-    case font-mime-for-ext ext of
+    case fast-mime-for-ext ext of
       Some ct -> ct
       None ->
         let resolved = mime/mime-registry-type (string/to-bytes ext) mime/registry-default in
