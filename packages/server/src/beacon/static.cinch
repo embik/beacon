@@ -21,16 +21,62 @@ import text/http as http
 
 export handle-static-parts
 
-has-unsafe-bytes: Bytes -> Nat -> Bool
-has-unsafe-bytes bs i =
+-- Check for control bytes (< 0x20 or 0x7F), backslash, or percent escapes.
+-- Returns 0 = clean & no '%', 1 = clean & has '%', 2 = unsafe byte present.
+scan-path-bytes: Bytes -> Nat -> Bool -> Nat
+scan-path-bytes bs i saw-pct =
   if i >= bytes/len bs then
-    False
+    if saw-pct then 1 else 0
   else
     let b = bytes/get-u8 bs i in
-    if b == 0 || b == 92 then
-      True
+    if lt-u8 b 32 || eq-u8 b 127 || eq-u8 b 92 then 2
+    else scan-path-bytes bs (i + 1) (saw-pct || eq-u8 b 37)
+
+hex-nibble: U8 -> Option U8
+hex-nibble b =
+  if ge-u8 b 48 && le-u8 b 57 then Some (wrapping-sub-u8 b 48)
+  else if ge-u8 b 65 && le-u8 b 70 then Some (wrapping-add-u8 (wrapping-sub-u8 b 65) 10)
+  else if ge-u8 b 97 && le-u8 b 102 then Some (wrapping-add-u8 (wrapping-sub-u8 b 97) 10)
+  else None
+
+-- RFC 3986 percent-decoding for static file paths.
+-- Rejects malformed escapes, control chars (< 0x20, 0x7F), encoded '/' (%2f), and encoded '\' (%5c).
+decode-pct-loop: Bytes -> Nat -> Bytes -> Nat -> Option Nat
+decode-pct-loop src i dst out-i =
+  let n = bytes/len src in
+  if i >= n then Some out-i
+  else
+    let b = bytes/get-u8 src i in
+    if eq-u8 b 37 then
+      if i + 2 >= n then None
+      else case (hex-nibble (bytes/get-u8 src (i + 1)), hex-nibble (bytes/get-u8 src (i + 2))) of
+        (Some hi, Some lo) ->
+          let dec = bit-or-u8 (wrapping-shl-u8 hi 4) lo in
+          if lt-u8 dec 32 || eq-u8 dec 127 || eq-u8 dec 47 || eq-u8 dec 92 then None
+          else
+            let _ = if out-i < bytes/len dst then bytes/set-u8 dst out-i dec else () in
+            decode-pct-loop src (i + 3) dst (out-i + 1)
+        _ -> None
     else
-      has-unsafe-bytes bs (i + 1)
+      let _ = if out-i < bytes/len dst then bytes/set-u8 dst out-i b else () in
+      decode-pct-loop src (i + 1) dst (out-i + 1)
+
+decode-request-path: String -> Option String
+decode-request-path raw-path =
+  let bs = string/to-bytes raw-path in
+  let kind = scan-path-bytes bs 0 False in
+  if kind == 2 then None
+  else if kind == 0 then Some raw-path
+  else
+    let dst = bytes/new (bytes/len bs) in
+    case decode-pct-loop bs 0 dst 0 of
+      None -> None
+      Some out-len ->
+        if out-len <= bytes/len dst then
+          let trimmed = bytes/new out-len in
+          let _ = bytes/copy-range trimmed dst 0 0 out-len in
+          string/from-bytes trimmed
+        else None
 
 strip-leading-slash: String -> String
 strip-leading-slash s =
@@ -41,20 +87,20 @@ strip-leading-slash s =
 
 resolve-safe-path: StaticConfig -> String -> Option Path
 resolve-safe-path cfg raw-path =
-  let bs = string/to-bytes raw-path in
-  if has-unsafe-bytes bs 0 then
-    None
-  -- string/has-substring takes (needle, text); reject parent segments before joining.
-  else if string/has-substring ".." raw-path then
-    None
-  else
-    let cleaned = http/clean-path raw-path in
-    let rel = strip-leading-slash cleaned in
-    let root-path = path/from-string cfg.root in
-    if string/byte-length rel == 0 then
-      Some (path/join root-path (path/from-string cfg.index))
-    else
-      Some (path/join root-path (path/from-string rel))
+  case decode-request-path raw-path of
+    None -> None
+    Some decoded ->
+      -- Check ".." after percent-decoding so %2e%2e is also rejected before path joining.
+      if not (string/has-prefix "/" decoded) || string/has-substring ".." decoded then
+        None
+      else
+        let cleaned = http/clean-path decoded in
+        let rel = strip-leading-slash cleaned in
+        let root-path = path/from-string cfg.root in
+        if string/byte-length rel == 0 then
+          Some (path/join root-path (path/from-string cfg.index))
+        else
+          Some (path/join root-path (path/from-string rel))
 
 default-cache-control: String
 default-cache-control = "public, max-age=0, must-revalidate"
