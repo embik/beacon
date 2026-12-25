@@ -23,7 +23,9 @@ load-server-tls-config cfg = do
         Ok key-pem -> case tls/load-x509-key-pair cert-pem key-pem of
           Err _ -> Err "tls: failed to parse PEM certificate/key pair"
           Ok pair ->
+            -- Restrict to TLS 1.3 only (RFC 8446) with modern AEAD suites and X25519/P-256.
             let c0 = tls/config-with-certificate pair tls/config-default in
-            let c1 = tls/config-with-cipher-suites (Cons tls/Aes128GcmSha256 (Cons tls/Aes256GcmSha384 (Cons tls/Chacha20Poly1305Sha256 Nil))) c0 in
-            let c2 = tls/config-with-curves (Cons tls/X25519 (Cons tls/P256 Nil)) c1 in
-            Ok (tls/config-with-alpn (Cons "h2" (Cons "http/1.1" Nil)) c2)
+            let c1 = tls/config-with-versions (Cons tls/Tls13 Nil) c0 in
+            let c2 = tls/config-with-cipher-suites (Cons tls/Aes128GcmSha256 (Cons tls/Aes256GcmSha384 (Cons tls/Chacha20Poly1305Sha256 Nil))) c1 in
+            let c3 = tls/config-with-curves (Cons tls/X25519 (Cons tls/P256 Nil)) c2 in
+            Ok (tls/config-with-alpn (Cons "h2" (Cons "http/1.1" Nil)) c3)
