@@ -16,7 +16,7 @@ import data/result (Result, Ok, Err)
 import data/string as string
 import effect/file as file
 import effect/fs as fs
-import engine/timer (coarse-clock-new, coarse-clock-destroy, coarse-date-refresh, coarse-date-to-string)
+import engine/timer (CoarseClockCache, coarse-date-refresh, coarse-date-to-string)
 import text/http as http
 
 export handle-static-parts
@@ -72,16 +72,12 @@ etag-matches inm etag = case inm of
   None -> False
   Some hdr -> hdr == "*" || hdr == etag || string/has-substring hdr etag
 
-format-http-date: U64 -> [IO, MVar] String
-format-http-date unix-sec = do
-  mclock <- coarse-clock-new
-  case mclock of
-    None -> ""
-    Some clock -> do
-      _ <- coarse-date-refresh clock unix-sec
-      date <- coarse-date-to-string clock
-      coarse-clock-destroy clock
-      date
+format-http-date: Option CoarseClockCache -> U64 -> [MVar] String
+format-http-date mclock unix-sec = case mclock of
+  None -> ""
+  Some clock -> do
+    _ <- coarse-date-refresh clock unix-sec
+    coarse-date-to-string clock
 
 apply-security-headers: Bool -> http/WireResponse -> http/WireResponse
 apply-security-headers is-tls resp =
@@ -93,8 +89,8 @@ apply-security-headers is-tls resp =
   else
     r3
 
-serve-file: StaticConfig -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] http/WireResponse
-serve-file cfg is-tls req-path target head-only inm = do
+serve-file: StaticConfig -> Option CoarseClockCache -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] http/WireResponse
+serve-file cfg mclock is-tls req-path target head-only inm = do
   stat-res <- file/fs-stat target
   case stat-res of
     Err fs/NotFound -> apply-security-headers is-tls (http/response-error http/status-not-found "404 not found")
@@ -106,7 +102,7 @@ serve-file cfg is-tls req-path target head-only inm = do
       let mtime-u64 = if lt-i64 mtime-ns 0 then 0 else wrapping-i64-to-u64 mtime-ns
       let mtime-sec = div-u64 mtime-u64 1000000000
       let etag = string/concat-all (Cons "\"" (Cons (string/from-hex-u64 mtime-sec) (Cons "-" (Cons (string/from-hex-u64 size) (Cons "\"" Nil)))))
-      last-mod <- format-http-date mtime-sec
+      last-mod <- format-http-date mclock mtime-sec
       let cc = match-cache-control cfg.cache req-path
       if etag-matches inm etag then
         let r0 = http/response-new http/status-not-modified http/header-empty (bytes/new 0) in
@@ -129,30 +125,30 @@ serve-file cfg is-tls req-path target head-only inm = do
               let r3 = http/resp-with-header r2 "Cache-Control" cc in
               apply-security-headers is-tls r3
 
-handle-resolved: StaticConfig -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] http/WireResponse
-handle-resolved cfg is-tls req-path target head-only inm = do
+handle-resolved: StaticConfig -> Option CoarseClockCache -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] http/WireResponse
+handle-resolved cfg mclock is-tls req-path target head-only inm = do
   meta-res <- fs/metadata target
   case meta-res of
     Err fs/NotFound -> apply-security-headers is-tls (http/response-error http/status-not-found "404 not found")
     Err fs/PermissionDenied -> apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
     Err _ -> apply-security-headers is-tls (http/response-error http/status-internal-server-error "500 internal server error")
     Ok file-meta -> case fs/file-meta-kind file-meta of
-      fs/IsFile -> serve-file cfg is-tls req-path target head-only inm
+      fs/IsFile -> serve-file cfg mclock is-tls req-path target head-only inm
       fs/IsDirectory ->
         if string/byte-length cfg.index == 0 then
           apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
         else
-          serve-file cfg is-tls req-path (path/join target (path/from-string cfg.index)) head-only inm
+          serve-file cfg mclock is-tls req-path (path/join target (path/from-string cfg.index)) head-only inm
       fs/IsOther -> apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
 
-handle-static-parts: StaticConfig -> Bool -> String -> String -> Option String -> [IO, MVar] http/WireResponse
-handle-static-parts cfg is-tls method req-path inm =
+handle-static-parts: StaticConfig -> Option CoarseClockCache -> Bool -> String -> String -> Option String -> [IO, MVar] http/WireResponse
+handle-static-parts cfg mclock is-tls method req-path inm =
   if method == http/method-get || method == http/method-head then
     let head-only = method == http/method-head in
     case resolve-safe-path cfg req-path of
       None -> apply-security-headers is-tls (http/response-error http/status-bad-request "400 bad request")
       Some target -> do
-        resp <- handle-resolved cfg is-tls req-path target head-only inm
+        resp <- handle-resolved cfg mclock is-tls req-path target head-only inm
         log-info (string/concat-all (Cons method (Cons " " (Cons req-path (Cons " -> " (Cons (string/from-nat (http/resp-status resp)) Nil))))))
         resp
   else
