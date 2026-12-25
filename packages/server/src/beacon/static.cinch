@@ -184,9 +184,10 @@ format-http-date mclock unix-sec = case mclock of
     _ <- coarse-date-refresh clock unix-sec
     coarse-date-to-string clock
 
-apply-security-headers: Bool -> http/WireResponse -> http/WireResponse
-apply-security-headers is-tls resp =
-  let r1 = http/resp-with-header resp "X-Content-Type-Options" "nosniff" in
+apply-security-headers: Bool -> String -> http/WireResponse -> http/WireResponse
+apply-security-headers is-tls date-hdr resp =
+  let r0 = if string/byte-length date-hdr > 0 then http/resp-with-header resp "Date" date-hdr else resp in
+  let r1 = http/resp-with-header r0 "X-Content-Type-Options" "nosniff" in
   let r2 = http/resp-with-header r1 "Referrer-Policy" "strict-origin-when-cross-origin" in
   let r3 = http/resp-with-header r2 "X-Frame-Options" "DENY" in
   if is-tls then
@@ -198,11 +199,11 @@ apply-security-headers is-tls resp =
 max-static-file-bytes: U64
 max-static-file-bytes = 67108864
 
-serve-stat: StaticConfig -> Option CoarseClockCache -> Bool -> String -> Path -> file/Stat -> Bool -> Option String -> [IO, MVar] http/WireResponse
-serve-stat cfg mclock is-tls req-path target st head-only inm = do
+serve-stat: StaticConfig -> Option CoarseClockCache -> String -> Bool -> String -> Path -> file/Stat -> Bool -> Option String -> [IO, MVar] http/WireResponse
+serve-stat cfg mclock date-hdr is-tls req-path target st head-only inm = do
   let size = file/stat-size st
   if gt-u64 size max-static-file-bytes then
-    apply-security-headers is-tls (http/response-error http/status-request-entity-too-large "413 content too large")
+    apply-security-headers is-tls date-hdr (http/response-error http/status-request-entity-too-large "413 content too large")
     else do
       let mtime-ns = file/stat-mtime-ns st
       let mtime-u64 = if lt-i64 mtime-ns 0 then 0 else wrapping-i64-to-u64 mtime-ns
@@ -215,7 +216,7 @@ serve-stat cfg mclock is-tls req-path target st head-only inm = do
         let r1 = http/resp-with-header r0 "ETag" etag in
         let r2 = http/resp-with-header r1 "Last-Modified" last-mod in
         let r3 = http/resp-with-header r2 "Cache-Control" cc in
-        apply-security-headers is-tls r3
+        apply-security-headers is-tls date-hdr r3
         else if head-only then
           -- RFC 9110 §9.3.2: HEAD returns the same Content-Length as GET without reading/sending the body.
           let ct = content-type-for-path (path/to-string target) in
@@ -224,20 +225,20 @@ serve-stat cfg mclock is-tls req-path target st head-only inm = do
           let r2 = http/resp-with-header r1 "ETag" etag in
           let r3 = http/resp-with-header r2 "Last-Modified" last-mod in
           let r4 = http/resp-with-header r3 "Cache-Control" cc in
-          apply-security-headers is-tls r4
+          apply-security-headers is-tls date-hdr r4
         else do
           read-res <- fs/read target
           case read-res of
-            Err fs/NotFound -> apply-security-headers is-tls (http/response-error http/status-not-found "404 not found")
-            Err fs/PermissionDenied -> apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
-            Err _ -> apply-security-headers is-tls (http/response-error http/status-internal-server-error "500 internal server error")
+            Err fs/NotFound -> apply-security-headers is-tls date-hdr (http/response-error http/status-not-found "404 not found")
+            Err fs/PermissionDenied -> apply-security-headers is-tls date-hdr (http/response-error http/status-forbidden "403 forbidden")
+            Err _ -> apply-security-headers is-tls date-hdr (http/response-error http/status-internal-server-error "500 internal server error")
             Ok body ->
               let ct = content-type-for-path (path/to-string target) in
               let r0 = http/response-bytes http/status-ok ct body in
               let r1 = http/resp-with-header r0 "ETag" etag in
               let r2 = http/resp-with-header r1 "Last-Modified" last-mod in
               let r3 = http/resp-with-header r2 "Cache-Control" cc in
-              apply-security-headers is-tls r3
+              apply-security-headers is-tls date-hdr r3
 
 -- Verify that a canonicalized filesystem path stays inside the canonical static root.
 -- Comparing with a trailing "/" avoids prefix confusion (e.g. "/var/www2" vs "/var/www").
@@ -248,55 +249,55 @@ path-within-root root target =
   else
     target == root || string/has-prefix (string/concat root "/") target
 
-serve-canonical-file: StaticConfig -> Option CoarseClockCache -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] http/WireResponse
-serve-canonical-file cfg mclock is-tls req-path target head-only inm = do
+serve-canonical-file: StaticConfig -> Option CoarseClockCache -> String -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] http/WireResponse
+serve-canonical-file cfg mclock date-hdr is-tls req-path target head-only inm = do
   -- Resolve symlinks via realpath(3) before reading so links cannot point outside root.
   canon-res <- file/fs-canonicalize target
   case canon-res of
-    Err fs/NotFound -> apply-security-headers is-tls (http/response-error http/status-not-found "404 not found")
-    Err fs/PermissionDenied -> apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
-    Err _ -> apply-security-headers is-tls (http/response-error http/status-internal-server-error "500 internal server error")
+    Err fs/NotFound -> apply-security-headers is-tls date-hdr (http/response-error http/status-not-found "404 not found")
+    Err fs/PermissionDenied -> apply-security-headers is-tls date-hdr (http/response-error http/status-forbidden "403 forbidden")
+    Err _ -> apply-security-headers is-tls date-hdr (http/response-error http/status-internal-server-error "500 internal server error")
     Ok canon-path ->
       if not (path-within-root cfg.root (path/to-string canon-path)) then
-        apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
+        apply-security-headers is-tls date-hdr (http/response-error http/status-forbidden "403 forbidden")
       else do
         stat-res <- file/fs-stat canon-path
         case stat-res of
-          Err fs/NotFound -> apply-security-headers is-tls (http/response-error http/status-not-found "404 not found")
-          Err fs/PermissionDenied -> apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
-          Err _ -> apply-security-headers is-tls (http/response-error http/status-internal-server-error "500 internal server error")
+          Err fs/NotFound -> apply-security-headers is-tls date-hdr (http/response-error http/status-not-found "404 not found")
+          Err fs/PermissionDenied -> apply-security-headers is-tls date-hdr (http/response-error http/status-forbidden "403 forbidden")
+          Err _ -> apply-security-headers is-tls date-hdr (http/response-error http/status-internal-server-error "500 internal server error")
           Ok st -> case file/stat-kind st of
-            file/StatFile -> serve-stat cfg mclock is-tls req-path canon-path st head-only inm
+            file/StatFile -> serve-stat cfg mclock date-hdr is-tls req-path canon-path st head-only inm
             file/StatDir ->
               if string/byte-length cfg.index == 0 then
-                apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
+                apply-security-headers is-tls date-hdr (http/response-error http/status-forbidden "403 forbidden")
               else
-                serve-index cfg mclock is-tls req-path (path/join canon-path (path/from-string cfg.index)) head-only inm
-            _ -> apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
+                serve-index cfg mclock date-hdr is-tls req-path (path/join canon-path (path/from-string cfg.index)) head-only inm
+            _ -> apply-security-headers is-tls date-hdr (http/response-error http/status-forbidden "403 forbidden")
 
-serve-index: StaticConfig -> Option CoarseClockCache -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] http/WireResponse
-serve-index cfg mclock is-tls req-path target head-only inm = do
+serve-index: StaticConfig -> Option CoarseClockCache -> String -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] http/WireResponse
+serve-index cfg mclock date-hdr is-tls req-path target head-only inm = do
   canon-res <- file/fs-canonicalize target
   case canon-res of
-    Err fs/NotFound -> apply-security-headers is-tls (http/response-error http/status-not-found "404 not found")
-    Err fs/PermissionDenied -> apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
-    Err _ -> apply-security-headers is-tls (http/response-error http/status-internal-server-error "500 internal server error")
+    Err fs/NotFound -> apply-security-headers is-tls date-hdr (http/response-error http/status-not-found "404 not found")
+    Err fs/PermissionDenied -> apply-security-headers is-tls date-hdr (http/response-error http/status-forbidden "403 forbidden")
+    Err _ -> apply-security-headers is-tls date-hdr (http/response-error http/status-internal-server-error "500 internal server error")
     Ok canon-path ->
       if not (path-within-root cfg.root (path/to-string canon-path)) then
-        apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
+        apply-security-headers is-tls date-hdr (http/response-error http/status-forbidden "403 forbidden")
       else do
         stat-res <- file/fs-stat canon-path
         case stat-res of
-          Err fs/NotFound -> apply-security-headers is-tls (http/response-error http/status-not-found "404 not found")
-          Err fs/PermissionDenied -> apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
-          Err _ -> apply-security-headers is-tls (http/response-error http/status-internal-server-error "500 internal server error")
+          Err fs/NotFound -> apply-security-headers is-tls date-hdr (http/response-error http/status-not-found "404 not found")
+          Err fs/PermissionDenied -> apply-security-headers is-tls date-hdr (http/response-error http/status-forbidden "403 forbidden")
+          Err _ -> apply-security-headers is-tls date-hdr (http/response-error http/status-internal-server-error "500 internal server error")
           Ok st -> case file/stat-kind st of
-            file/StatFile -> serve-stat cfg mclock is-tls req-path canon-path st head-only inm
-            _ -> apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
+            file/StatFile -> serve-stat cfg mclock date-hdr is-tls req-path canon-path st head-only inm
+            _ -> apply-security-headers is-tls date-hdr (http/response-error http/status-forbidden "403 forbidden")
 
-handle-resolved: StaticConfig -> Option CoarseClockCache -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] http/WireResponse
-handle-resolved cfg mclock is-tls req-path target head-only inm =
-  serve-canonical-file cfg mclock is-tls req-path target head-only inm
+handle-resolved: StaticConfig -> Option CoarseClockCache -> String -> Bool -> String -> Path -> Bool -> Option String -> [IO, MVar] http/WireResponse
+handle-resolved cfg mclock date-hdr is-tls req-path target head-only inm =
+  serve-canonical-file cfg mclock date-hdr is-tls req-path target head-only inm
 
 has-control-byte: Bytes -> Nat -> Bool
 has-control-byte bs i =
@@ -331,18 +332,18 @@ format-access-line: String -> String -> Nat -> String
 format-access-line method req-path status =
   string/concat-all (Cons (sanitize-log-field method) (Cons " " (Cons (sanitize-log-field req-path) (Cons " -> " (Cons (string/from-nat status) (Cons "\n" Nil))))))
 
-handle-static-parts: StaticConfig -> Option CoarseClockCache -> Bool -> String -> String -> Option String -> [IO, MVar] (http/WireResponse, String)
-handle-static-parts cfg mclock is-tls method req-path inm =
+handle-static-parts: StaticConfig -> Option CoarseClockCache -> String -> Bool -> String -> String -> Option String -> [IO, MVar] (http/WireResponse, String)
+handle-static-parts cfg mclock date-hdr is-tls method req-path inm =
   if method == http/method-get || method == http/method-head then
     let head-only = method == http/method-head in
     case resolve-safe-path cfg req-path of
       None ->
-        let resp = apply-security-headers is-tls (http/response-error http/status-bad-request "400 bad request") in
+        let resp = apply-security-headers is-tls date-hdr (http/response-error http/status-bad-request "400 bad request") in
         (resp, format-access-line method req-path (http/resp-status resp))
       Some target -> do
-        resp <- handle-resolved cfg mclock is-tls req-path target head-only inm
+        resp <- handle-resolved cfg mclock date-hdr is-tls req-path target head-only inm
         (resp, format-access-line method req-path (http/resp-status resp))
   else
     let r = http/response-error http/status-method-not-allowed "405 method not allowed" in
-    let resp = apply-security-headers is-tls (http/resp-with-header r "Allow" "GET, HEAD") in
+    let resp = apply-security-headers is-tls date-hdr (http/resp-with-header r "Allow" "GET, HEAD") in
     (resp, format-access-line method req-path (http/resp-status resp))
