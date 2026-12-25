@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Repeatable HTTP/2 + TLS 1.3 static file benchmark: beacon vs Caddy.
+# Repeatable, physically isolated HTTP/2 + TLS 1.3 static file benchmark: beacon vs Caddy.
 # Requires: cinch-seed (or CINCH_BIN), h2load, openssl, python3, taskset, curl.
 
 set -euo pipefail
@@ -10,8 +10,13 @@ CADDY_VERSION="${CADDY_VERSION:-2.11.9}"
 CADDY_BIN="${CADDY_BIN:-$BENCH_DIR/bin/caddy-$CADDY_VERSION}"
 CINCH_BIN="${CINCH_BIN:-cinch-seed}"
 CINCH_BASE="${CINCH_BASE:-/usr/share/cinch/stdlib}"
-SERVER_CPUS="${SERVER_CPUS:-0,1}"
-CLIENT_CPUS="${CLIENT_CPUS:-4-15}"
+# Isolate whole physical cores (on 8C/16T: cores 0-1 = CPUs 0,1,8,9; cores 2-7 = CPUs 2-7,10-15).
+SERVER_CPUS="${SERVER_CPUS:-0,1,8,9}"
+CLIENT_CPUS="${CLIENT_CPUS:-2-7,10-15}"
+SERVER_THREADS="${SERVER_THREADS:-4}"
+CLIENT_THREADS="${CLIENT_THREADS:-4}"
+DURATION="${DURATION:-5}"
+WARMUP="${WARMUP:-1}"
 BEACON_PORT="${BEACON_PORT:-19443}"
 CADDY_PORT="${CADDY_PORT:-19444}"
 
@@ -57,8 +62,7 @@ if [[ ! -f "$BENCH_DIR/tls/cert.pem" || ! -f "$BENCH_DIR/tls/key.pem" ]]; then
     -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null
 fi
 
-# 3. Build beacon with optimizations enabled.
-# Prefer newest installed LLVM (e.g. LLVM 23 matching dev-lang/cinch's LLVM_SLOT).
+# 3. Build beacon with optimizations enabled (prefer newest LLVM slot).
 for llvm_dir in /usr/lib/llvm/22/bin /usr/lib/llvm/23/bin; do
   [[ -d "$llvm_dir" ]] && export PATH="$llvm_dir:$PATH"
 done
@@ -76,7 +80,7 @@ cat <<EOF > "$BENCH_DIR/beacon.toml"
 [server]
 host = "127.0.0.1"
 port = $BEACON_PORT
-workers = ${BEACON_WORKERS:-4}
+workers = ${BEACON_WORKERS:-$SERVER_THREADS}
 max_connections = ${BEACON_MAX_CONNS:-1024}
 
 [static]
@@ -102,13 +106,21 @@ https://127.0.0.1:$CADDY_PORT {
 }
 EOF
 
-run_h2load() {
-  local url="$1" conns="$2" streams="$3" reqs="$4"
-  # Brief warmup
-  taskset -c "$CLIENT_CPUS" h2load -n 200 -c "$conns" -m "$streams" -t 1 "$url" >/dev/null 2>&1 || true
-  local out
-  out="$(taskset -c "$CLIENT_CPUS" h2load -n "$reqs" -c "$conns" -m "$streams" -t 1 "$url" 2>&1)"
-  local rps bw failed
+verify_flow_control() {
+  local label="$1" url="$2"
+  local out failed
+  out="$(taskset -c "$CLIENT_CPUS" h2load -w 16 -W 16 -n 100 -c 4 -m 8 -t 2 "$url" 2>&1)"
+  failed="$(awk '/requests:/{print $10}' <<<"$out")"
+  if [[ "${failed:-1}" != "0" ]]; then
+    echo "FAIL: $label failed strict 64 KiB H2 flow-control check (failed=${failed:-?})" >&2
+    exit 1
+  fi
+}
+
+run_h2load_dur() {
+  local url="$1" conns="$2" streams="$3"
+  local out rps bw failed
+  out="$(taskset -c "$CLIENT_CPUS" h2load -D "$DURATION" --warm-up-time="$WARMUP" -c "$conns" -m "$streams" -t "$CLIENT_THREADS" "$url" 2>&1)"
   rps="$(awk '/finished in/{gsub(/,/,""); print $4}' <<<"$out")"
   bw="$(awk '/finished in/{print $6}' <<<"$out")"
   failed="$(awk '/requests:/{print $10}' <<<"$out")"
@@ -133,23 +145,23 @@ bench_server() {
   taskset -c "$SERVER_CPUS" "$@" >/dev/null 2>&1 &
   SERVER_PID=$!
   sleep 1
-  local r1 r64 r10 r100 rss
-  r1="$(run_h2load "https://127.0.0.1:${port}/1k.json" 1 32 5000)"
-  r64="$(run_h2load "https://127.0.0.1:${port}/1k.json" 64 16 10000)"
-  r10="$(run_h2load "https://127.0.0.1:${port}/10k.html" 32 16 10000)"
-  r100="$(run_h2load "https://127.0.0.1:${port}/100k.js" 16 16 2000)"
+  verify_flow_control "$label" "https://127.0.0.1:${port}/100k.js"
+  local r1 r10 r100 rss
+  r1="$(run_h2load_dur "https://127.0.0.1:${port}/1k.json" 64 16)"
+  r10="$(run_h2load_dur "https://127.0.0.1:${port}/10k.html" 32 16)"
+  r100="$(run_h2load_dur "https://127.0.0.1:${port}/100k.js" 16 16)"
   rss="$(sum_rss_kb "$SERVER_PID")"
   pkill -TERM -P "$SERVER_PID" 2>/dev/null || true
   kill "$SERVER_PID" 2>/dev/null || true
   wait "$SERVER_PID" 2>/dev/null || true
   SERVER_PID=""
-  printf "| %s | %s | %s | %s | %s | %s |\n" "$label" "$r1" "$r64" "$r10" "$r100" "$rss"
+  printf "| %s | %s | %s | %s | %s |\n" "$label" "$r1" "$r10" "$r100" "$rss"
 }
 
 echo
-echo "HTTP/2 + TLS 1.3 Static Benchmark (server CPUs: $SERVER_CPUS, client CPUs: $CLIENT_CPUS)"
+echo "HTTP/2 + TLS 1.3 Sustained Benchmark (${DURATION}s + ${WARMUP}s warmup, server CPUs: $SERVER_CPUS, client CPUs: $CLIENT_CPUS, h2load -t $CLIENT_THREADS)"
 echo
-echo "| Server | 1k (c=1,m=32) | 1k (c=64,m=16) | 10k (c=32,m=16) | 100k (c=16,m=16) | Total Peak RSS |"
-echo "| --- | --- | --- | --- | --- | --- |"
-bench_server "beacon (4w, uring)" "$BEACON_PORT" "$BENCH_DIR/beacon" --config "$BENCH_DIR/beacon.toml"
-bench_server "caddy v${CADDY_VERSION}" "$CADDY_PORT" "$CADDY_BIN" run --config "$BENCH_DIR/Caddyfile" --adapter caddyfile
+echo "| Server | 1k (c=64,m=16) | 10k (c=32,m=16) | 100k (c=16,m=16) | Total Peak RSS |"
+echo "| --- | --- | --- | --- | --- |"
+bench_server "beacon (${SERVER_THREADS}w, uring)" "$BEACON_PORT" "$BENCH_DIR/beacon" --config "$BENCH_DIR/beacon.toml"
+bench_server "caddy v${CADDY_VERSION} (P=${SERVER_THREADS})" "$CADDY_PORT" env "GOMAXPROCS=$SERVER_THREADS" "$CADDY_BIN" run --config "$BENCH_DIR/Caddyfile" --adapter caddyfile
