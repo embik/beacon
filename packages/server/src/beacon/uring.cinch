@@ -23,7 +23,7 @@ import engine/reactor/linux as linux
 import engine/timer (CoarseClockCache, coarse-clock-new, coarse-clock-destroy, coarse-date-refresh, coarse-date-to-string)
 import engine/types (Fd, IoToken, Completion)
 import net/http/hpack/codec as hpack
-import net/http/types (hdr-method, hdr-path)
+import net/http/types (hdr-method, hdr-path, hdr-scheme)
 import net/http/v2/conn as h2
 import net/http/v2/frame as h2-frame
 import net/http/priority as prio
@@ -47,6 +47,10 @@ max-tls-in-bytes = 65536
 
 max-tx-queue-bytes: Nat
 max-tx-queue-bytes = 4194304
+
+-- Cap total pinned HTTP/2 response bodies awaiting client WINDOW_UPDATE per connection.
+max-h2-pending-bytes: Nat
+max-h2-pending-bytes = 16777216
 
 max-rx-buf-bytes: ServerConfig -> Nat
 max-rx-buf-bytes srv = srv.max-header-bytes + srv.max-body-bytes + 65536
@@ -236,27 +240,32 @@ decrypt-tls-records fast buf = do
 -- HTTP/2 header extraction, HPACK response encoding, and plaintext frame step.
 -- ---------------------------------------------------------------------------
 
--- Extract RFC 9113 mandatory :method and :path pseudo-headers plus optional if-none-match.
--- Returns None for :method/:path when omitted so malformed requests get 400 instead of GET /.
-extract-h2-headers: I64 -> I64 -> U32 -> U32 -> Option String -> Option String -> Option String -> [MVar] (Option String, Option String, Option String)
-extract-h2-headers hdrs-addr text-addr i count cur-method cur-path cur-inm =
-  if ge-u32 i count then (cur-method, cur-path, cur-inm)
+-- Extract RFC 9113 §8.3.1 mandatory :method, :scheme, and :path pseudo-headers plus if-none-match.
+-- Returns None when omitted so malformed requests receive 400 Bad Request.
+extract-h2-headers: I64 -> I64 -> U32 -> U32 -> Option String -> Option String -> Bool -> Option String -> [MVar] (Option String, Option String, Bool, Option String)
+extract-h2-headers hdrs-addr text-addr i count cur-method cur-path has-scheme cur-inm =
+  if ge-u32 i count then (cur-method, cur-path, has-scheme, cur-inm)
   else do
     h <- hpack/header-read-at hdrs-addr i
     let nxt = wrapping-add-u32 i 1
     if eq-u8 h.known hdr-method then do
         m <- read-ptr-string text-addr h.val-off h.val-len
-        extract-h2-headers hdrs-addr text-addr nxt count (Some m) cur-path cur-inm
+        extract-h2-headers hdrs-addr text-addr nxt count (Some m) cur-path has-scheme cur-inm
       else if eq-u8 h.known hdr-path then do
         p <- read-ptr-string text-addr h.val-off h.val-len
-        extract-h2-headers hdrs-addr text-addr nxt count cur-method (Some p) cur-inm
+        extract-h2-headers hdrs-addr text-addr nxt count cur-method (Some p) has-scheme cur-inm
+      else if eq-u8 h.known hdr-scheme then
+        extract-h2-headers hdrs-addr text-addr nxt count cur-method cur-path (gt-u32 h.val-len 0) cur-inm
       else do
         n <- read-ptr-string text-addr h.name-off h.name-len
         if n == "if-none-match" then do
             v <- read-ptr-string text-addr h.val-off h.val-len
-            extract-h2-headers hdrs-addr text-addr nxt count cur-method cur-path (Some v)
+            extract-h2-headers hdrs-addr text-addr nxt count cur-method cur-path has-scheme (Some v)
           else
-            extract-h2-headers hdrs-addr text-addr nxt count cur-method cur-path cur-inm
+            extract-h2-headers hdrs-addr text-addr nxt count cur-method cur-path has-scheme cur-inm
+
+pending-body-bytes: HashMap Nat Bytes -> Nat
+pending-body-bytes m = hash-map/fold (\_ bs acc -> acc + bytes/len bs) 0 m
 
 ascii-lower-bytes-loop: Bytes -> Bytes -> Nat -> Bytes
 ascii-lower-bytes-loop src dst i =
@@ -388,33 +397,37 @@ step-h2-tls st-cfg mclock date-hdr fast h2 rx-buf rx-off rx-len tx-buf tx-pos tx
         let next-off = wrapping-add-u32 rx-off fr.fr-consumed
         if eq-u32 fr.fr-status h2/feed-headers-ready then do
             hcnt <- h2/decoded-hdr-count h2
-            (mmethod, mpath, inm) <- extract-h2-headers (h2/decoded-hdrs-addr h2) (h2/decoded-text-addr h2) 0 hcnt None None None
+            (mmethod, mpath, has-scheme, inm) <- extract-h2-headers (h2/decoded-hdrs-addr h2) (h2/decoded-text-addr h2) 0 hcnt None None False None
             (resp, log-line) <- case (mmethod, mpath) of
               (Some method, Some req-path) ->
-                if string/byte-length method == 0 || string/byte-length req-path == 0 then
+                if not has-scheme || string/byte-length method == 0 || string/byte-length req-path == 0 then
                   (http/response-error http/status-bad-request "400 bad request", "BAD_H2 -> 400\n")
                 else
                   handle-static-parts st-cfg mclock date-hdr True method req-path inm
               _ -> (http/response-error http/status-bad-request "400 bad request", "BAD_H2 -> 400\n")
             let logs2 = Cons log-line log-acc
-            let avail = saturating-sub-u32 tx-cap fr.fr-tx-pos
-            if gt-u32 fr.fr-tx-pos 0 && lt-u32 avail 4096 then do
-                chunk <- seal-tls-range fast tx-buf (u32-to-nat fr.fr-tx-pos)
-                (next-tx, pending2) <- h2-send-response-full h2 fr.fr-stream-id resp tx-buf 0 tx-cap pending
-                if eq-u32 fr.fr-consumed 0 then do
-                    log-write-batch (reverse-list logs2 Nil)
-                    (out, pending3) <- finish-h2-tls fast h2 tx-buf next-tx tx-cap (Cons chunk out-acc) pending2
-                    (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), out, pending3)
-                  else
-                    step-h2-tls st-cfg mclock date-hdr fast h2 rx-buf next-off rx-len tx-buf next-tx tx-cap (Cons chunk out-acc) logs2 pending2
+            if pending-body-bytes pending + bytes/len (http/resp-body resp) > max-h2-pending-bytes then do
+                log-write-batch (reverse-list logs2 Nil)
+                (False, bytes/new 0, bytes/new 0, hash-map/empty)
               else do
-                (next-tx, pending2) <- h2-send-response-full h2 fr.fr-stream-id resp tx-buf fr.fr-tx-pos tx-cap pending
-                if eq-u32 fr.fr-consumed 0 then do
-                    log-write-batch (reverse-list logs2 Nil)
-                    (out, pending3) <- finish-h2-tls fast h2 tx-buf next-tx tx-cap out-acc pending2
-                    (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), out, pending3)
-                  else
-                    step-h2-tls st-cfg mclock date-hdr fast h2 rx-buf next-off rx-len tx-buf next-tx tx-cap out-acc logs2 pending2
+                let avail = saturating-sub-u32 tx-cap fr.fr-tx-pos
+                if gt-u32 fr.fr-tx-pos 0 && lt-u32 avail 4096 then do
+                    chunk <- seal-tls-range fast tx-buf (u32-to-nat fr.fr-tx-pos)
+                    (next-tx, pending2) <- h2-send-response-full h2 fr.fr-stream-id resp tx-buf 0 tx-cap pending
+                    if eq-u32 fr.fr-consumed 0 then do
+                        log-write-batch (reverse-list logs2 Nil)
+                        (out, pending3) <- finish-h2-tls fast h2 tx-buf next-tx tx-cap (Cons chunk out-acc) pending2
+                        (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), out, pending3)
+                      else
+                        step-h2-tls st-cfg mclock date-hdr fast h2 rx-buf next-off rx-len tx-buf next-tx tx-cap (Cons chunk out-acc) logs2 pending2
+                  else do
+                    (next-tx, pending2) <- h2-send-response-full h2 fr.fr-stream-id resp tx-buf fr.fr-tx-pos tx-cap pending
+                    if eq-u32 fr.fr-consumed 0 then do
+                        log-write-batch (reverse-list logs2 Nil)
+                        (out, pending3) <- finish-h2-tls fast h2 tx-buf next-tx tx-cap out-acc pending2
+                        (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), out, pending3)
+                      else
+                        step-h2-tls st-cfg mclock date-hdr fast h2 rx-buf next-off rx-len tx-buf next-tx tx-cap out-acc logs2 pending2
           else if eq-u32 fr.fr-status h2/feed-goaway || eq-u32 fr.fr-status h2/feed-error then do
             log-write-batch (reverse-list log-acc Nil)
             acc2 <- if gt-u32 fr.fr-tx-pos 0 then do
