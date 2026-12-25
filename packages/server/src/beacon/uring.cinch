@@ -17,6 +17,7 @@ import data/nat as nat
 import data/option (Option, Some, None)
 import data/result (Result, Ok, Err)
 import data/string as string
+import effect/clock as clock
 import effect/random as random
 import engine/reactor/linux as linux
 import engine/timer (CoarseClockCache, coarse-clock-new, coarse-clock-destroy)
@@ -61,6 +62,16 @@ tok-send = 3
 
 tok-close: U64
 tok-close = 4
+
+tok-timer: U64
+tok-timer = 5
+
+-- Connection inactivity deadlines (nanoseconds) prevent stalled peers from holding slots forever.
+handshake-timeout-ns: U64
+handshake-timeout-ns = 10000000000
+
+idle-timeout-ns: U64
+idle-timeout-ns = 30000000000
 
 make-token: U64 -> I32 -> IoToken
 make-token tag fd =
@@ -471,6 +482,7 @@ data ConnSlot = {
   slot-tx-off: Nat,
   slot-tx-queue: Bytes,
   slot-req-count: Nat,
+  slot-last-active-ns: U64,
   slot-kernel: ConnKernel
 }
 
@@ -542,8 +554,8 @@ finish-recv-slot rx conns key slot peer-ok keep-open =
 -- CQE handlers: accept, recv, send, close.
 -- ---------------------------------------------------------------------------
 
-make-slot: Fd -> ConnPhase -> Bool -> ConnSlot
-make-slot fd ph is-tls = ConnSlot
+make-slot: Fd -> ConnPhase -> Bool -> U64 -> ConnSlot
+make-slot fd ph is-tls now-ns = ConnSlot
   { slot-fd = fd
   , slot-phase = ph
   , slot-rx-buf = bytes/new 16384
@@ -552,18 +564,19 @@ make-slot fd ph is-tls = ConnSlot
   , slot-tx-off = 0
   , slot-tx-queue = bytes/new 0
   , slot-req-count = 0
+  , slot-last-active-ns = now-ns
   , slot-kernel = conn-on-accept is-tls
   }
 
-handle-accept: linux/Reactor -> Option tls/Config -> Nat -> HashMap Nat ConnSlot -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
-handle-accept rx tls-opt max-conns conns fd-raw =
+handle-accept: linux/Reactor -> Option tls/Config -> Nat -> U64 -> HashMap Nat ConnSlot -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-accept rx tls-opt max-conns now-ns conns fd-raw =
   if lt-i32 fd-raw 0 then conns
   else if not (conn-accept-allowed (hash-map/size conns) max-conns) then do
     _ <- linux/sqe-prep-close rx (Fd fd-raw) (make-token tok-close fd-raw)
     conns
   else case tls-opt of
     None -> do
-      let slot = make-slot (Fd fd-raw) (PhasePlain (bytes/new 0)) False
+      let slot = make-slot (Fd fd-raw) (PhasePlain (bytes/new 0)) False now-ns
       arm-recv rx slot
       hash-map/insert-nat (i32-to-nat fd-raw) slot conns
     Some tls-cfg -> do
@@ -573,7 +586,7 @@ handle-accept rx tls-opt max-conns conns fd-raw =
           _ <- linux/sqe-prep-close rx (Fd fd-raw) (make-token tok-close fd-raw)
           conns
         Ok hs -> do
-          let slot = make-slot (Fd fd-raw) (PhaseHandshake hs) True
+          let slot = make-slot (Fd fd-raw) (PhaseHandshake hs) True now-ns
           arm-recv rx slot
           hash-map/insert-nat (i32-to-nat fd-raw) slot conns
 
@@ -628,8 +641,8 @@ handle-recv-h1 rx srv-cfg st-cfg mclock conns key slot fast h1-rx incoming = do
           if not enq-ok then force-close-slot rx conns key s2
             else finish-recv-slot rx conns key s2 (not peer-closed) keep-open
 
-handle-recv: linux/Reactor -> ServerConfig -> StaticConfig -> Option CoarseClockCache -> Bytes -> U32 -> HashMap Nat ConnSlot -> I32 -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
-handle-recv rx srv-cfg st-cfg mclock tx-scratch tx-cap conns fd-raw res =
+handle-recv: linux/Reactor -> ServerConfig -> StaticConfig -> Option CoarseClockCache -> Bytes -> U32 -> U64 -> HashMap Nat ConnSlot -> I32 -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-recv rx srv-cfg st-cfg mclock tx-scratch tx-cap now-ns conns fd-raw res =
   let key = i32-to-nat fd-raw in
   case hash-map/lookup-nat key conns of
     None -> conns
@@ -637,6 +650,7 @@ handle-recv rx srv-cfg st-cfg mclock tx-scratch tx-cap conns fd-raw res =
       if le-i32 res 0 then
         force-close-slot rx conns key slot
       else do
+        let slot = ConnSlot { ..slot, slot-last-active-ns = now-ns }
         let incoming = slice-bytes slot.slot-rx-buf 0 (i32-to-nat res)
         case slot.slot-phase of
           PhasePlain h1-rx -> do
@@ -688,8 +702,8 @@ handle-recv rx srv-cfg st-cfg mclock tx-scratch tx-cap conns fd-raw res =
           PhaseH1 fast h1-rx ->
             handle-recv-h1 rx srv-cfg st-cfg mclock conns key slot fast h1-rx incoming
 
-handle-send: linux/Reactor -> HashMap Nat ConnSlot -> I32 -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
-handle-send rx conns fd-raw res =
+handle-send: linux/Reactor -> U64 -> HashMap Nat ConnSlot -> I32 -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-send rx now-ns conns fd-raw res =
   let key = i32-to-nat fd-raw in
   case hash-map/lookup-nat key conns of
     None -> conns
@@ -697,6 +711,7 @@ handle-send rx conns fd-raw res =
       if le-i32 res 0 then
         force-close-slot rx conns key slot
       else
+        let slot = ConnSlot { ..slot, slot-last-active-ns = now-ns } in
         let new-off = slot.slot-tx-off + i32-to-nat res in
         let active-len = bytes/len slot.slot-tx-active in
         let has-partial = new-off < active-len in
@@ -725,9 +740,40 @@ handle-send rx conns fd-raw res =
 -- Worker event loop & multi-worker fork launcher.
 -- ---------------------------------------------------------------------------
 
+arm-tick-timer: linux/Reactor -> Bytes -> [MVar] Unit
+arm-tick-timer rx ts-buf = do
+  let ts-addr = bytes/bytes-data ts-buf
+  _ <- linux/write-timespec ts-addr 1 0
+  let _ = hold-bytes ts-buf ()
+  _ <- linux/sqe-prep-timeout rx (wrapping-i64-to-u64 ts-addr) 0 0 (make-token tok-timer 0)
+  ()
+
+slot-timed-out: ConnSlot -> U64 -> Bool
+slot-timed-out slot now-ns =
+  let elapsed = if ge-u64 now-ns slot.slot-last-active-ns then wrapping-sub-u64 now-ns slot.slot-last-active-ns else 0 in
+  let limit = case slot.slot-phase of
+        PhaseHandshake _ -> handshake-timeout-ns
+        _ -> idle-timeout-ns
+  in gt-u64 elapsed limit
+
+-- Close any connection that exceeded its handshake or idle deadline.
+sweep-expired-list: linux/Reactor -> U64 -> List (Nat, ConnSlot) -> HashMap Nat ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
+sweep-expired-list rx now-ns entries conns = case entries of
+  Nil -> conns
+  Cons pair rest -> case pair of
+    (key, slot) ->
+      if slot-timed-out slot now-ns then do
+          conns2 <- force-close-slot rx conns key slot
+          sweep-expired-list rx now-ns rest conns2
+        else
+          sweep-expired-list rx now-ns rest conns
+
+sweep-expired: linux/Reactor -> U64 -> HashMap Nat ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
+sweep-expired rx now-ns conns = sweep-expired-list rx now-ns (hash-map/to-list conns) conns
+
 #[diverges]
-process-cqes: linux/Reactor -> Fd -> Option tls/Config -> ServerConfig -> StaticConfig -> Option CoarseClockCache -> Nat -> Bytes -> U32 -> Bytes -> I32 -> I32 -> HashMap Nat ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
-process-cqes rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf idx count conns =
+process-cqes: linux/Reactor -> Fd -> Option tls/Config -> ServerConfig -> StaticConfig -> Option CoarseClockCache -> Nat -> Bytes -> U32 -> Bytes -> Bytes -> U64 -> I32 -> I32 -> HashMap Nat ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
+process-cqes rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf ts-buf now-ns idx count conns =
   if ge-i32 idx count then conns
   else do
     let cqe-addr = wrapping-add-i64 (bytes/bytes-data cqe-buf) (wrapping-u64-to-i64 (nat-to-u64-clamped (i32-to-nat idx * 16)))
@@ -740,25 +786,29 @@ process-cqes rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-
             _ <- linux/sqe-prep-accept-multishot rx listen-fd 0 (make-token tok-accept listen-fd.fd-raw)
             ()
           else ()
-        handle-accept rx tls-opt max-conns conns cqe.cqe-res
+        handle-accept rx tls-opt max-conns now-ns conns cqe.cqe-res
       else if eq-u64 tag tok-recv then
-        handle-recv rx srv-cfg st-cfg mclock tx-scratch tx-cap conns fd-raw cqe.cqe-res
+        handle-recv rx srv-cfg st-cfg mclock tx-scratch tx-cap now-ns conns fd-raw cqe.cqe-res
       else if eq-u64 tag tok-send then
-        handle-send rx conns fd-raw cqe.cqe-res
+        handle-send rx now-ns conns fd-raw cqe.cqe-res
+      else if eq-u64 tag tok-timer then do
+        arm-tick-timer rx ts-buf
+        sweep-expired rx now-ns conns
       else
         conns
-    process-cqes rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf (wrapping-add-i32 idx 1) count next-conns
+    process-cqes rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf ts-buf now-ns (wrapping-add-i32 idx 1) count next-conns
 
 #[diverges]
-reactor-loop: linux/Reactor -> Fd -> Option tls/Config -> ServerConfig -> StaticConfig -> Option CoarseClockCache -> Nat -> Bytes -> U32 -> Bytes -> HashMap Nat ConnSlot -> [IO, MVar] Result String Unit
-reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf conns = do
+reactor-loop: linux/Reactor -> Fd -> Option tls/Config -> ServerConfig -> StaticConfig -> Option CoarseClockCache -> Nat -> Bytes -> U32 -> Bytes -> Bytes -> HashMap Nat ConnSlot -> [IO, MVar] Result String Unit
+reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf ts-buf conns = do
   n <- linux/tick rx 1 (bytes/bytes-data cqe-buf) 64
   let _ = hold-bytes cqe-buf n
   if lt-i32 n 0 then
-    reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf conns
+    reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf ts-buf conns
     else do
-      next-conns <- process-cqes rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf 0 n conns
-      reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf next-conns
+      now-ns <- clock/monotonic-ns
+      next-conns <- process-cqes rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf ts-buf now-ns 0 n conns
+      reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf ts-buf next-conns
 
 -- Parse one decimal IPv4 octet in [0, 255] starting at byte index `i`.
 parse-octet: Bytes -> Nat -> Nat -> Nat -> Option (U8, Nat)
@@ -841,9 +891,11 @@ run-uring-worker tls-opt srv-cfg max-conns st-cfg =
         let tx-scratch = bytes/new tx-cap-nat
         let tx-cap = nat-to-u32-clamped tx-cap-nat
         let cqe-buf = bytes/new 1024
+        let ts-buf = bytes/new 16
         mclock <- coarse-clock-new
         _ <- linux/sqe-prep-accept-multishot rx listen-fd 0 (make-token tok-accept listen-fd.fd-raw)
-        res <- reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf hash-map/empty
+        arm-tick-timer rx ts-buf
+        res <- reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf ts-buf hash-map/empty
         _ <- case mclock of { None -> (); Some c -> coarse-clock-destroy c }
         linux/destroy rx
         res
