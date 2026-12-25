@@ -1,7 +1,7 @@
 -- Non-blocking per-worker Linux `io_uring` event loop with `SO_REUSEPORT`,
 -- `Net.Tls.Fast` TLS 1.3 + ALPN (`h2`, `http/1.1`), and `Net.Http.V2.Conn`.
 
-import beacon/config (StaticConfig)
+import beacon/config (ServerConfig, StaticConfig)
 import beacon/conn-kernel
 import beacon/log
 import beacon/static (handle-static-parts)
@@ -39,6 +39,16 @@ foreign import ccall "fork" c-fork: [IO] I32
 -- ---------------------------------------------------------------------------
 -- Token tags and conversion helpers.
 -- ---------------------------------------------------------------------------
+
+-- Per-connection memory caps prevent slow or stalled peers from exhausting worker RAM.
+max-tls-in-bytes: Nat
+max-tls-in-bytes = 65536
+
+max-tx-queue-bytes: Nat
+max-tx-queue-bytes = 4194304
+
+max-rx-buf-bytes: ServerConfig -> Nat
+max-rx-buf-bytes srv = srv.max-header-bytes + srv.max-body-bytes + 65536
 
 tok-accept: U64
 tok-accept = 1
@@ -404,37 +414,43 @@ step-h2-tls st-cfg mclock fast h2 rx-buf rx-off rx-len tx-buf tx-pos tx-cap out-
 
 -- Process HTTP/1.1 requests in plaintext buffer.
 #[diverges]
-step-h1-plain: StaticConfig -> Option CoarseClockCache -> Bool -> Bytes -> List Bytes -> List String -> [IO, MVar] (Bool, Bytes, Bytes)
-step-h1-plain st-cfg mclock is-tls buf out-acc log-acc =
+step-h1-plain: ServerConfig -> StaticConfig -> Option CoarseClockCache -> Bool -> Nat -> Bytes -> List Bytes -> List String -> [IO, MVar] (Bool, Nat, Bytes, Bytes)
+step-h1-plain srv-cfg st-cfg mclock is-tls req-count buf out-acc log-acc =
   if bytes/len buf == 0 then do
     log-write-batch (reverse-list log-acc Nil)
     let out = case out-acc of
           Nil -> bytes/new 0
           Cons single Nil -> single
           _ -> bytes-build/concat (reverse-list out-acc Nil)
-    (True, bytes/new 0, out)
-  else case http/parse-request-limit 1048576 10485760 buf of
+    (True, req-count, bytes/new 0, out)
+  else if bytes/len buf > max-rx-buf-bytes srv-cfg then do
+    log-write-batch (reverse-list log-acc Nil)
+    (False, req-count, bytes/new 0, bytes/new 0)
+  else case http/parse-request-limit srv-cfg.max-header-bytes srv-cfg.max-body-bytes buf of
     Ok (req, used) -> do
       (resp0, log-line) <- handle-static-parts st-cfg mclock is-tls (http/req-method req) (http/req-path req) (http/req-header req "If-None-Match")
       let logs2 = Cons log-line log-acc
-      let closing = http/req-close req
+      let next-count = req-count + 1
+      -- Close after this response if client requested close, keep_alive is off, or request cap reached.
+      let hit-cap = srv-cfg.max-requests-per-conn > 0 && next-count >= srv-cfg.max-requests-per-conn
+      let closing = http/req-close req || not srv-cfg.keep-alive || hit-cap
       let resp1 = if closing then http/resp-with-header resp0 "Connection" "close" else resp0
       let wire = http/render-response-for (http/req-method req) resp1
       if closing then do
           log-write-batch (reverse-list logs2 Nil)
-          (False, bytes/new 0, bytes-build/concat (reverse-list (Cons wire out-acc) Nil))
+          (False, next-count, bytes/new 0, bytes-build/concat (reverse-list (Cons wire out-acc) Nil))
         else
-          step-h1-plain st-cfg mclock is-tls (slice-bytes buf used (bytes/len buf)) (Cons wire out-acc) logs2
+          step-h1-plain srv-cfg st-cfg mclock is-tls next-count (slice-bytes buf used (bytes/len buf)) (Cons wire out-acc) logs2
     Err http/ProtoIncomplete -> do
       log-write-batch (reverse-list log-acc Nil)
       let out = case out-acc of
             Nil -> bytes/new 0
             Cons single Nil -> single
             _ -> bytes-build/concat (reverse-list out-acc Nil)
-      (True, buf, out)
+      (True, req-count, buf, out)
     Err _ -> do
       log-write-batch (reverse-list log-acc Nil)
-      (False, bytes/new 0, bytes/new 0)
+      (False, req-count, bytes/new 0, bytes/new 0)
 
 -- ---------------------------------------------------------------------------
 -- Per-connection state stored in each worker's HashMap.
@@ -454,6 +470,7 @@ data ConnSlot = {
   slot-tx-active: Bytes,
   slot-tx-off: Nat,
   slot-tx-queue: Bytes,
+  slot-req-count: Nat,
   slot-kernel: ConnKernel
 }
 
@@ -477,20 +494,24 @@ arm-recv rx slot = do
   _ <- linux/sqe-prep-recv rx slot.slot-fd addr cap 0 (make-token tok-recv slot.slot-fd.fd-raw)
   ()
 
-enqueue-send: linux/Reactor -> ConnSlot -> Bytes -> [MVar] ConnSlot
+-- Queue outbound wire bytes; returns (False, slot) if a slow reader exceeds max-tx-queue-bytes.
+enqueue-send: linux/Reactor -> ConnSlot -> Bytes -> [MVar] (Bool, ConnSlot)
 enqueue-send rx slot wire =
-  if bytes/len wire == 0 then slot
+  if bytes/len wire == 0 then (True, slot)
   else case conn-on-enqueue-send slot.slot-kernel of
-    (SendIgnore, _) -> slot
+    (SendIgnore, _) -> (True, slot)
     (SendAppendQueue, ck2) ->
-      let q = if bytes/len slot.slot-tx-queue == 0 then wire else bytes-build/concat (Cons slot.slot-tx-queue (Cons wire Nil)) in
-      ConnSlot { ..slot, slot-tx-queue = q, slot-kernel = ck2 }
+      if bytes/len slot.slot-tx-queue + bytes/len wire > max-tx-queue-bytes then
+        (False, slot)
+      else
+        let q = if bytes/len slot.slot-tx-queue == 0 then wire else bytes-build/concat (Cons slot.slot-tx-queue (Cons wire Nil)) in
+        (True, ConnSlot { ..slot, slot-tx-queue = q, slot-kernel = ck2 })
     (SendSubmitNow, ck2) -> do
       let addr = wrapping-i64-to-u64 (bytes/bytes-data wire)
       let len = nat-to-u32-clamped (bytes/len wire)
       let _ = hold-bytes wire ()
       _ <- linux/sqe-prep-send rx slot.slot-fd addr len 0 (make-token tok-send slot.slot-fd.fd-raw)
-      ConnSlot { ..slot, slot-tx-active = wire, slot-tx-off = 0, slot-kernel = ck2 }
+      (True, ConnSlot { ..slot, slot-tx-active = wire, slot-tx-off = 0, slot-kernel = ck2 })
 
 close-slot-now: linux/Reactor -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
 close-slot-now rx conns key slot = do
@@ -530,6 +551,7 @@ make-slot fd ph is-tls = ConnSlot
   , slot-tx-active = bytes/new 0
   , slot-tx-off = 0
   , slot-tx-queue = bytes/new 0
+  , slot-req-count = 0
   , slot-kernel = conn-on-accept is-tls
   }
 
@@ -555,47 +577,59 @@ handle-accept rx tls-opt max-conns conns fd-raw =
           arm-recv rx slot
           hash-map/insert-nat (i32-to-nat fd-raw) slot conns
 
-handle-recv-h2: linux/Reactor -> StaticConfig -> Option CoarseClockCache -> Bytes -> U32 -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> tls-fast/Conn -> h2/Conn -> Bytes -> HashMap Nat Bytes -> Bytes -> [IO, MVar] (HashMap Nat ConnSlot)
-handle-recv-h2 rx st-cfg mclock tx-scratch tx-cap conns key slot fast h2 h2-rx pending incoming = do
+handle-recv-h2: linux/Reactor -> ServerConfig -> StaticConfig -> Option CoarseClockCache -> Bytes -> U32 -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> tls-fast/Conn -> h2/Conn -> Bytes -> HashMap Nat Bytes -> Bytes -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-recv-h2 rx srv-cfg st-cfg mclock tx-scratch tx-cap conns key slot fast h2 h2-rx pending incoming = do
   let tls-buf = if bytes/len slot.slot-tls-in == 0 then incoming else bytes-build/concat (Cons slot.slot-tls-in (Cons incoming Nil))
-  (ok, peer-closed, plain, tls-rem) <- decrypt-tls-records fast tls-buf
-  if not ok then
+  if bytes/len tls-buf > max-tls-in-bytes then
     force-close-slot rx conns key slot
-    else if bytes/len plain == 0 then
-      finish-recv-slot rx conns key (ConnSlot { ..slot, slot-tls-in = tls-rem }) (not peer-closed) True
     else do
-      let rx-comb = if bytes/len h2-rx == 0 then plain else bytes-build/concat (Cons h2-rx (Cons plain Nil))
-      (keep-open, h2-rem, out-wire, pending2) <- step-h2-tls st-cfg mclock fast h2 rx-comb 0 (nat-to-u32-clamped (bytes/len rx-comb)) tx-scratch 0 tx-cap Nil Nil pending
-      let s1 = ConnSlot
-            { ..slot
-            , slot-phase = PhaseH2 fast h2 h2-rem pending2
-            , slot-tls-in = tls-rem
-            }
-      s2 <- enqueue-send rx s1 out-wire
-      finish-recv-slot rx conns key s2 (not peer-closed) keep-open
+      (ok, peer-closed, plain, tls-rem) <- decrypt-tls-records fast tls-buf
+      if not ok then
+        force-close-slot rx conns key slot
+        else if bytes/len plain == 0 then
+          finish-recv-slot rx conns key (ConnSlot { ..slot, slot-tls-in = tls-rem }) (not peer-closed) True
+        else do
+          let rx-comb = if bytes/len h2-rx == 0 then plain else bytes-build/concat (Cons h2-rx (Cons plain Nil))
+          if bytes/len rx-comb > max-rx-buf-bytes srv-cfg then
+            force-close-slot rx conns key slot
+            else do
+              (keep-open, h2-rem, out-wire, pending2) <- step-h2-tls st-cfg mclock fast h2 rx-comb 0 (nat-to-u32-clamped (bytes/len rx-comb)) tx-scratch 0 tx-cap Nil Nil pending
+              let s1 = ConnSlot
+                    { ..slot
+                    , slot-phase = PhaseH2 fast h2 h2-rem pending2
+                    , slot-tls-in = tls-rem
+                    }
+              (enq-ok, s2) <- enqueue-send rx s1 out-wire
+              if not enq-ok then force-close-slot rx conns key s2
+                else finish-recv-slot rx conns key s2 (not peer-closed) keep-open
 
-handle-recv-h1: linux/Reactor -> StaticConfig -> Option CoarseClockCache -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> tls-fast/Conn -> Bytes -> Bytes -> [IO, MVar] (HashMap Nat ConnSlot)
-handle-recv-h1 rx st-cfg mclock conns key slot fast h1-rx incoming = do
+handle-recv-h1: linux/Reactor -> ServerConfig -> StaticConfig -> Option CoarseClockCache -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> tls-fast/Conn -> Bytes -> Bytes -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-recv-h1 rx srv-cfg st-cfg mclock conns key slot fast h1-rx incoming = do
   let tls-buf = if bytes/len slot.slot-tls-in == 0 then incoming else bytes-build/concat (Cons slot.slot-tls-in (Cons incoming Nil))
-  (ok, peer-closed, plain, tls-rem) <- decrypt-tls-records fast tls-buf
-  if not ok then
+  if bytes/len tls-buf > max-tls-in-bytes then
     force-close-slot rx conns key slot
-    else if bytes/len plain == 0 then
-      finish-recv-slot rx conns key (ConnSlot { ..slot, slot-tls-in = tls-rem }) (not peer-closed) True
     else do
-      let rx-comb = if bytes/len h1-rx == 0 then plain else bytes-build/concat (Cons h1-rx (Cons plain Nil))
-      (keep-open, h1-rem, out-plain) <- step-h1-plain st-cfg mclock True rx-comb Nil Nil
-      out-wire <- seal-tls-records fast out-plain
-      let s1 = ConnSlot
-            { ..slot
-            , slot-phase = PhaseH1 fast h1-rem
-            , slot-tls-in = tls-rem
-            }
-      s2 <- enqueue-send rx s1 out-wire
-      finish-recv-slot rx conns key s2 (not peer-closed) keep-open
+      (ok, peer-closed, plain, tls-rem) <- decrypt-tls-records fast tls-buf
+      if not ok then
+        force-close-slot rx conns key slot
+        else if bytes/len plain == 0 then
+          finish-recv-slot rx conns key (ConnSlot { ..slot, slot-tls-in = tls-rem }) (not peer-closed) True
+        else do
+          let rx-comb = if bytes/len h1-rx == 0 then plain else bytes-build/concat (Cons h1-rx (Cons plain Nil))
+          (keep-open, next-reqs, h1-rem, out-plain) <- step-h1-plain srv-cfg st-cfg mclock True slot.slot-req-count rx-comb Nil Nil
+          out-wire <- seal-tls-records fast out-plain
+          let s1 = ConnSlot
+                { ..slot
+                , slot-phase = PhaseH1 fast h1-rem
+                , slot-tls-in = tls-rem
+                , slot-req-count = next-reqs
+                }
+          (enq-ok, s2) <- enqueue-send rx s1 out-wire
+          if not enq-ok then force-close-slot rx conns key s2
+            else finish-recv-slot rx conns key s2 (not peer-closed) keep-open
 
-handle-recv: linux/Reactor -> StaticConfig -> Option CoarseClockCache -> Bytes -> U32 -> HashMap Nat ConnSlot -> I32 -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
-handle-recv rx st-cfg mclock tx-scratch tx-cap conns fd-raw res =
+handle-recv: linux/Reactor -> ServerConfig -> StaticConfig -> Option CoarseClockCache -> Bytes -> U32 -> HashMap Nat ConnSlot -> I32 -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-recv rx srv-cfg st-cfg mclock tx-scratch tx-cap conns fd-raw res =
   let key = i32-to-nat fd-raw in
   case hash-map/lookup-nat key conns of
     None -> conns
@@ -607,47 +641,52 @@ handle-recv rx st-cfg mclock tx-scratch tx-cap conns fd-raw res =
         case slot.slot-phase of
           PhasePlain h1-rx -> do
             let rx-comb = if bytes/len h1-rx == 0 then incoming else bytes-build/concat (Cons h1-rx (Cons incoming Nil))
-            (keep-open, h1-rem, out-wire) <- step-h1-plain st-cfg mclock False rx-comb Nil Nil
-            let s1 = ConnSlot { ..slot, slot-phase = PhasePlain h1-rem }
-            s2 <- enqueue-send rx s1 out-wire
-            finish-recv-slot rx conns key s2 True keep-open
+            (keep-open, next-reqs, h1-rem, out-wire) <- step-h1-plain srv-cfg st-cfg mclock False slot.slot-req-count rx-comb Nil Nil
+            let s1 = ConnSlot { ..slot, slot-phase = PhasePlain h1-rem, slot-req-count = next-reqs }
+            (enq-ok, s2) <- enqueue-send rx s1 out-wire
+            if not enq-ok then force-close-slot rx conns key s2
+              else finish-recv-slot rx conns key s2 True keep-open
           PhaseHandshake hs -> case tls-fast/fast-server-feed hs incoming of
             Err _ -> force-close-slot rx conns key slot
             Ok (hs2, out-wire, app-data, _) -> do
-              s1 <- enqueue-send rx (ConnSlot { ..slot, slot-phase = PhaseHandshake hs2 }) out-wire
-              if tls-fast/fast-server-handshake-complete hs2 then do
-                  let alpn = tls/state-negotiated-protocol (tls-fast/fast-server-state hs2)
-                  fast <- tls-fast/fast-server-handoff hs2
-                  let ck-active = conn-on-handshake-complete s1.slot-kernel
-                  if alpn == "h2" then do
-                      h2 <- h2/new h2/role-server 128
-                      pos <- h2/write-initial-settings h2 (bytes/bytes-data tx-scratch) 0 tx-cap
-                      let _ = hold-bytes tx-scratch pos
-                      settings-wire <- seal-tls-range fast tx-scratch (u32-to-nat pos)
-                      s2 <- enqueue-send rx (ConnSlot { ..s1, slot-phase = PhaseH2 fast h2 (bytes/new 0) hash-map/empty, slot-kernel = ck-active }) settings-wire
-                      if bytes/len app-data > 0 then do
-                          (keep-open, h2-rem, resp-wire, pending2) <- step-h2-tls st-cfg mclock fast h2 app-data 0 (nat-to-u32-clamped (bytes/len app-data)) tx-scratch 0 tx-cap Nil Nil hash-map/empty
-                          let s3 = ConnSlot { ..s2, slot-phase = PhaseH2 fast h2 h2-rem pending2 }
-                          s4 <- enqueue-send rx s3 resp-wire
-                          finish-recv-slot rx conns key s4 True keep-open
-                        else
-                          finish-recv-slot rx conns key s2 True True
-                    else do
-                      let s2 = ConnSlot { ..s1, slot-phase = PhaseH1 fast (bytes/new 0), slot-kernel = ck-active }
-                      if bytes/len app-data > 0 then do
-                          (keep-open, h1-rem, out-plain) <- step-h1-plain st-cfg mclock True app-data Nil Nil
-                          resp-wire <- seal-tls-records fast out-plain
-                          let s3 = ConnSlot { ..s2, slot-phase = PhaseH1 fast h1-rem }
-                          s4 <- enqueue-send rx s3 resp-wire
-                          finish-recv-slot rx conns key s4 True keep-open
-                        else
-                          finish-recv-slot rx conns key s2 True True
-                else
-                  finish-recv-slot rx conns key s1 True True
+              (enq1, s1) <- enqueue-send rx (ConnSlot { ..slot, slot-phase = PhaseHandshake hs2 }) out-wire
+              if not enq1 then force-close-slot rx conns key s1
+                else if tls-fast/fast-server-handshake-complete hs2 then do
+                    let alpn = tls/state-negotiated-protocol (tls-fast/fast-server-state hs2)
+                    fast <- tls-fast/fast-server-handoff hs2
+                    let ck-active = conn-on-handshake-complete s1.slot-kernel
+                    if alpn == "h2" then do
+                        h2 <- h2/new h2/role-server 128
+                        pos <- h2/write-initial-settings h2 (bytes/bytes-data tx-scratch) 0 tx-cap
+                        let _ = hold-bytes tx-scratch pos
+                        settings-wire <- seal-tls-range fast tx-scratch (u32-to-nat pos)
+                        (enq2, s2) <- enqueue-send rx (ConnSlot { ..s1, slot-phase = PhaseH2 fast h2 (bytes/new 0) hash-map/empty, slot-kernel = ck-active }) settings-wire
+                        if not enq2 then force-close-slot rx conns key s2
+                          else if bytes/len app-data > 0 then do
+                              (keep-open, h2-rem, resp-wire, pending2) <- step-h2-tls st-cfg mclock fast h2 app-data 0 (nat-to-u32-clamped (bytes/len app-data)) tx-scratch 0 tx-cap Nil Nil hash-map/empty
+                              let s3 = ConnSlot { ..s2, slot-phase = PhaseH2 fast h2 h2-rem pending2 }
+                              (enq3, s4) <- enqueue-send rx s3 resp-wire
+                              if not enq3 then force-close-slot rx conns key s4
+                                else finish-recv-slot rx conns key s4 True keep-open
+                            else
+                              finish-recv-slot rx conns key s2 True True
+                      else do
+                        let s2 = ConnSlot { ..s1, slot-phase = PhaseH1 fast (bytes/new 0), slot-kernel = ck-active }
+                        if bytes/len app-data > 0 then do
+                            (keep-open, next-reqs, h1-rem, out-plain) <- step-h1-plain srv-cfg st-cfg mclock True 0 app-data Nil Nil
+                            resp-wire <- seal-tls-records fast out-plain
+                            let s3 = ConnSlot { ..s2, slot-phase = PhaseH1 fast h1-rem, slot-req-count = next-reqs }
+                            (enq3, s4) <- enqueue-send rx s3 resp-wire
+                            if not enq3 then force-close-slot rx conns key s4
+                              else finish-recv-slot rx conns key s4 True keep-open
+                          else
+                            finish-recv-slot rx conns key s2 True True
+                  else
+                    finish-recv-slot rx conns key s1 True True
           PhaseH2 fast h2 h2-rx pending ->
-            handle-recv-h2 rx st-cfg mclock tx-scratch tx-cap conns key slot fast h2 h2-rx pending incoming
+            handle-recv-h2 rx srv-cfg st-cfg mclock tx-scratch tx-cap conns key slot fast h2 h2-rx pending incoming
           PhaseH1 fast h1-rx ->
-            handle-recv-h1 rx st-cfg mclock conns key slot fast h1-rx incoming
+            handle-recv-h1 rx srv-cfg st-cfg mclock conns key slot fast h1-rx incoming
 
 handle-send: linux/Reactor -> HashMap Nat ConnSlot -> I32 -> I32 -> [IO, MVar] (HashMap Nat ConnSlot)
 handle-send rx conns fd-raw res =
@@ -687,8 +726,8 @@ handle-send rx conns fd-raw res =
 -- ---------------------------------------------------------------------------
 
 #[diverges]
-process-cqes: linux/Reactor -> Fd -> Option tls/Config -> StaticConfig -> Option CoarseClockCache -> Nat -> Bytes -> U32 -> Bytes -> I32 -> I32 -> HashMap Nat ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
-process-cqes rx listen-fd tls-opt st-cfg mclock max-conns tx-scratch tx-cap cqe-buf idx count conns =
+process-cqes: linux/Reactor -> Fd -> Option tls/Config -> ServerConfig -> StaticConfig -> Option CoarseClockCache -> Nat -> Bytes -> U32 -> Bytes -> I32 -> I32 -> HashMap Nat ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
+process-cqes rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf idx count conns =
   if ge-i32 idx count then conns
   else do
     let cqe-addr = wrapping-add-i64 (bytes/bytes-data cqe-buf) (wrapping-u64-to-i64 (nat-to-u64-clamped (i32-to-nat idx * 16)))
@@ -703,23 +742,23 @@ process-cqes rx listen-fd tls-opt st-cfg mclock max-conns tx-scratch tx-cap cqe-
           else ()
         handle-accept rx tls-opt max-conns conns cqe.cqe-res
       else if eq-u64 tag tok-recv then
-        handle-recv rx st-cfg mclock tx-scratch tx-cap conns fd-raw cqe.cqe-res
+        handle-recv rx srv-cfg st-cfg mclock tx-scratch tx-cap conns fd-raw cqe.cqe-res
       else if eq-u64 tag tok-send then
         handle-send rx conns fd-raw cqe.cqe-res
       else
         conns
-    process-cqes rx listen-fd tls-opt st-cfg mclock max-conns tx-scratch tx-cap cqe-buf (wrapping-add-i32 idx 1) count next-conns
+    process-cqes rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf (wrapping-add-i32 idx 1) count next-conns
 
 #[diverges]
-reactor-loop: linux/Reactor -> Fd -> Option tls/Config -> StaticConfig -> Option CoarseClockCache -> Nat -> Bytes -> U32 -> Bytes -> HashMap Nat ConnSlot -> [IO, MVar] Result String Unit
-reactor-loop rx listen-fd tls-opt st-cfg mclock max-conns tx-scratch tx-cap cqe-buf conns = do
+reactor-loop: linux/Reactor -> Fd -> Option tls/Config -> ServerConfig -> StaticConfig -> Option CoarseClockCache -> Nat -> Bytes -> U32 -> Bytes -> HashMap Nat ConnSlot -> [IO, MVar] Result String Unit
+reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf conns = do
   n <- linux/tick rx 1 (bytes/bytes-data cqe-buf) 64
   let _ = hold-bytes cqe-buf n
   if lt-i32 n 0 then
-    reactor-loop rx listen-fd tls-opt st-cfg mclock max-conns tx-scratch tx-cap cqe-buf conns
+    reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf conns
     else do
-      next-conns <- process-cqes rx listen-fd tls-opt st-cfg mclock max-conns tx-scratch tx-cap cqe-buf 0 n conns
-      reactor-loop rx listen-fd tls-opt st-cfg mclock max-conns tx-scratch tx-cap cqe-buf next-conns
+      next-conns <- process-cqes rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf 0 n conns
+      reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf next-conns
 
 -- Parse one decimal IPv4 octet in [0, 255] starting at byte index `i`.
 parse-octet: Bytes -> Nat -> Nat -> Nat -> Option (U8, Nat)
@@ -791,9 +830,9 @@ bind-tcp-reuseport-host host port backlog = case parse-ipv4-host host of
           else Ok (Fd (wrapping-i64-to-i32 fd))
     hold-bytes scratch-buf res
 
-run-uring-worker: Option tls/Config -> String -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-run-uring-worker tls-opt host port max-conns st-cfg =
-  case bind-tcp-reuseport-host host (nat-to-u16-clamped port) 512 of
+run-uring-worker: Option tls/Config -> ServerConfig -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+run-uring-worker tls-opt srv-cfg max-conns st-cfg =
+  case bind-tcp-reuseport-host srv-cfg.host (nat-to-u16-clamped srv-cfg.port) 512 of
     Err msg -> Err msg
     Ok listen-fd -> case linux/new 2048 of
       Err _ -> Err "uring server: failed to initialize io_uring"
@@ -804,33 +843,35 @@ run-uring-worker tls-opt host port max-conns st-cfg =
         let cqe-buf = bytes/new 1024
         mclock <- coarse-clock-new
         _ <- linux/sqe-prep-accept-multishot rx listen-fd 0 (make-token tok-accept listen-fd.fd-raw)
-        res <- reactor-loop rx listen-fd tls-opt st-cfg mclock max-conns tx-scratch tx-cap cqe-buf hash-map/empty
+        res <- reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock max-conns tx-scratch tx-cap cqe-buf hash-map/empty
         _ <- case mclock of { None -> (); Some c -> coarse-clock-destroy c }
         linux/destroy rx
         res
 
 #[diverges]
-fork-uring-workers: Nat -> Option tls/Config -> String -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-fork-uring-workers remaining tls-opt host port per-worker-conns st-cfg =
+fork-uring-workers: Nat -> Option tls/Config -> ServerConfig -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+fork-uring-workers remaining tls-opt srv-cfg per-worker-conns st-cfg =
   if remaining <= 1 then
-    run-uring-worker tls-opt host port per-worker-conns st-cfg
+    run-uring-worker tls-opt srv-cfg per-worker-conns st-cfg
   else do
     pid <- c-fork
     if eq-i32 pid 0 then
-      run-uring-worker tls-opt host port per-worker-conns st-cfg
+      run-uring-worker tls-opt srv-cfg per-worker-conns st-cfg
       else
-        fork-uring-workers (nat/saturating-sub remaining 1) tls-opt host port per-worker-conns st-cfg
+        fork-uring-workers (nat/saturating-sub remaining 1) tls-opt srv-cfg per-worker-conns st-cfg
 
-listen-and-serve-uring: Option tls/Config -> String -> Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-listen-and-serve-uring tls-opt host port workers max-conns st-cfg =
-  let per-worker = if workers == 0 then max-conns else (max-conns + workers - 1) / workers in
+listen-and-serve-uring: Option tls/Config -> ServerConfig -> StaticConfig -> [IO, MVar] Result String Unit
+listen-and-serve-uring tls-opt srv-cfg st-cfg =
+  let w = srv-cfg.workers in
+  let mc = srv-cfg.max-connections in
+  let per-worker = if w == 0 then mc else if mc == 0 then 1 else (mc + w - 1) / w in
   let capped = if per-worker == 0 then 1 else per-worker in
-  fork-uring-workers workers tls-opt host port capped st-cfg
+  fork-uring-workers srv-cfg.workers tls-opt srv-cfg capped st-cfg
 
-listen-and-serve-uring-tls: tls/Config -> String -> Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-listen-and-serve-uring-tls tls-cfg host port workers max-conns st-cfg =
-  listen-and-serve-uring (Some tls-cfg) host port workers max-conns st-cfg
+listen-and-serve-uring-tls: tls/Config -> ServerConfig -> StaticConfig -> [IO, MVar] Result String Unit
+listen-and-serve-uring-tls tls-cfg srv-cfg st-cfg =
+  listen-and-serve-uring (Some tls-cfg) srv-cfg st-cfg
 
-listen-and-serve-uring-plain: String -> Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-listen-and-serve-uring-plain host port workers max-conns st-cfg =
-  listen-and-serve-uring None host port workers max-conns st-cfg
+listen-and-serve-uring-plain: ServerConfig -> StaticConfig -> [IO, MVar] Result String Unit
+listen-and-serve-uring-plain srv-cfg st-cfg =
+  listen-and-serve-uring None srv-cfg st-cfg
