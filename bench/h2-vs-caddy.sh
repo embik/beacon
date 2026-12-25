@@ -19,8 +19,10 @@ DURATION="${DURATION:-5}"
 WARMUP="${WARMUP:-1}"
 BEACON_PORT="${BEACON_PORT:-19443}"
 CADDY_PORT="${CADDY_PORT:-19444}"
+NGINX_PORT="${NGINX_PORT:-19445}"
+NGINX_BIN="${NGINX_BIN:-$(command -v nginx 2>/dev/null || ([ -x /usr/sbin/nginx ] && echo /usr/sbin/nginx) || true)}"
 
-mkdir -p "$BENCH_DIR/bin" "$BENCH_DIR/www" "$BENCH_DIR/tls"
+mkdir -p "$BENCH_DIR/bin" "$BENCH_DIR/www" "$BENCH_DIR/tls" "$BENCH_DIR/nginx"
 
 SERVER_PID=""
 cleanup() {
@@ -106,6 +108,47 @@ https://127.0.0.1:$CADDY_PORT {
 }
 EOF
 
+cat <<EOF > "$BENCH_DIR/nginx/nginx.conf"
+worker_processes $SERVER_THREADS;
+daemon off;
+pid $BENCH_DIR/nginx/nginx.pid;
+error_log /dev/null crit;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    default_type application/octet-stream;
+    types {
+        text/html html;
+        application/json json;
+        text/javascript js;
+    }
+    access_log off;
+    sendfile on;
+    tcp_nopush on;
+    tcp_nodelay on;
+    client_body_temp_path $BENCH_DIR/nginx/body;
+    proxy_temp_path $BENCH_DIR/nginx/proxy;
+    fastcgi_temp_path $BENCH_DIR/nginx/fastcgi;
+    uwsgi_temp_path $BENCH_DIR/nginx/uwsgi;
+    scgi_temp_path $BENCH_DIR/nginx/scgi;
+
+    server {
+        listen 127.0.0.1:$NGINX_PORT ssl reuseport;
+        http2 on;
+        ssl_certificate $BENCH_DIR/tls/cert.pem;
+        ssl_certificate_key $BENCH_DIR/tls/key.pem;
+        ssl_protocols TLSv1.3;
+        root $BENCH_DIR/www;
+        location / {
+            try_files \$uri =404;
+        }
+    }
+}
+EOF
+
 verify_flow_control() {
   local label="$1" url="$2"
   local out failed
@@ -165,3 +208,9 @@ echo "| Server | 1k (c=64,m=16) | 10k (c=32,m=16) | 100k (c=16,m=16) | Total Pea
 echo "| --- | --- | --- | --- | --- |"
 bench_server "beacon (${SERVER_THREADS}w, uring)" "$BEACON_PORT" "$BENCH_DIR/beacon" --config "$BENCH_DIR/beacon.toml"
 bench_server "caddy v${CADDY_VERSION} (P=${SERVER_THREADS})" "$CADDY_PORT" env "GOMAXPROCS=$SERVER_THREADS" "$CADDY_BIN" run --config "$BENCH_DIR/Caddyfile" --adapter caddyfile
+if [[ -n "$NGINX_BIN" && -x "$NGINX_BIN" ]]; then
+  NGINX_VER="$("$NGINX_BIN" -v 2>&1 | sed 's/.*nginx\///')"
+  bench_server "nginx ${NGINX_VER} (${SERVER_THREADS}w)" "$NGINX_PORT" "$NGINX_BIN" -p "$BENCH_DIR/nginx" -c "$BENCH_DIR/nginx/nginx.conf"
+else
+  echo "| nginx | skipped (install www-servers/nginx or set NGINX_BIN) | - | - | - |"
+fi
