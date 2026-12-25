@@ -236,7 +236,9 @@ decrypt-tls-records fast buf = do
 -- HTTP/2 header extraction, HPACK response encoding, and plaintext frame step.
 -- ---------------------------------------------------------------------------
 
-extract-h2-headers: I64 -> I64 -> U32 -> U32 -> String -> String -> Option String -> [MVar] (String, String, Option String)
+-- Extract RFC 9113 mandatory :method and :path pseudo-headers plus optional if-none-match.
+-- Returns None for :method/:path when omitted so malformed requests get 400 instead of GET /.
+extract-h2-headers: I64 -> I64 -> U32 -> U32 -> Option String -> Option String -> Option String -> [MVar] (Option String, Option String, Option String)
 extract-h2-headers hdrs-addr text-addr i count cur-method cur-path cur-inm =
   if ge-u32 i count then (cur-method, cur-path, cur-inm)
   else do
@@ -244,10 +246,10 @@ extract-h2-headers hdrs-addr text-addr i count cur-method cur-path cur-inm =
     let nxt = wrapping-add-u32 i 1
     if eq-u8 h.known hdr-method then do
         m <- read-ptr-string text-addr h.val-off h.val-len
-        extract-h2-headers hdrs-addr text-addr nxt count m cur-path cur-inm
+        extract-h2-headers hdrs-addr text-addr nxt count (Some m) cur-path cur-inm
       else if eq-u8 h.known hdr-path then do
         p <- read-ptr-string text-addr h.val-off h.val-len
-        extract-h2-headers hdrs-addr text-addr nxt count cur-method p cur-inm
+        extract-h2-headers hdrs-addr text-addr nxt count cur-method (Some p) cur-inm
       else do
         n <- read-ptr-string text-addr h.name-off h.name-len
         if n == "if-none-match" then do
@@ -384,8 +386,14 @@ step-h2-tls st-cfg mclock fast h2 rx-buf rx-off rx-len tx-buf tx-pos tx-cap out-
         let next-off = wrapping-add-u32 rx-off fr.fr-consumed
         if eq-u32 fr.fr-status h2/feed-headers-ready then do
             hcnt <- h2/decoded-hdr-count h2
-            (method, path, inm) <- extract-h2-headers (h2/decoded-hdrs-addr h2) (h2/decoded-text-addr h2) 0 hcnt "GET" "/" None
-            (resp, log-line) <- handle-static-parts st-cfg mclock True method path inm
+            (mmethod, mpath, inm) <- extract-h2-headers (h2/decoded-hdrs-addr h2) (h2/decoded-text-addr h2) 0 hcnt None None None
+            (resp, log-line) <- case (mmethod, mpath) of
+              (Some method, Some req-path) ->
+                if string/byte-length method == 0 || string/byte-length req-path == 0 then
+                  (http/response-error http/status-bad-request "400 bad request", "BAD_H2 -> 400\n")
+                else
+                  handle-static-parts st-cfg mclock True method req-path inm
+              _ -> (http/response-error http/status-bad-request "400 bad request", "BAD_H2 -> 400\n")
             let logs2 = Cons log-line log-acc
             let avail = saturating-sub-u32 tx-cap fr.fr-tx-pos
             if gt-u32 fr.fr-tx-pos 0 && lt-u32 avail 4096 then do
@@ -671,6 +679,8 @@ handle-recv rx srv-cfg st-cfg mclock tx-scratch tx-cap now-ns conns fd-raw res =
                     let ck-active = conn-on-handshake-complete s1.slot-kernel
                     if alpn == "h2" then do
                         h2 <- h2/new h2/role-server 128
+                        -- Bound RST_STREAM and control-frame rates (RFC 9113 / Rapid Reset).
+                        h2/set-flood-limits h2 h2/default-rst-budget h2/default-ctrl-budget
                         pos <- h2/write-initial-settings h2 (bytes/bytes-data tx-scratch) 0 tx-cap
                         let _ = hold-bytes tx-scratch pos
                         settings-wire <- seal-tls-range fast tx-scratch (u32-to-nat pos)
@@ -765,7 +775,10 @@ sweep-expired-list rx now-ns entries conns = case entries of
       if slot-timed-out slot now-ns then do
           conns2 <- force-close-slot rx conns key slot
           sweep-expired-list rx now-ns rest conns2
-        else
+        else do
+          _ <- case slot.slot-phase of
+            PhaseH2 _ h2 _ _ -> h2/refill-budgets h2 64 128
+            _ -> ()
           sweep-expired-list rx now-ns rest conns
 
 sweep-expired: linux/Reactor -> U64 -> HashMap Nat ConnSlot -> [IO, MVar] (HashMap Nat ConnSlot)
