@@ -172,14 +172,14 @@ decrypt-tls-loop fast buf off acc =
       -- Plaintext alert: close cleanly.
       (True, True, acc, bytes/new 0)
     else if eq-u8 rtype 23 then do
-      let rec-buf = slice-bytes buf off (off + wire-len)
-      rec <- tls-fast/fast-conn-open-in-place fast (bytes/bytes-data rec-buf) (nat-to-u32-clamped wire-len)
-      let _ = hold-bytes rec-buf rec.ok
+      let rec-addr = wrapping-add-i64 (bytes/bytes-data buf) (wrapping-u64-to-i64 (nat-to-u64-clamped off))
+      rec <- tls-fast/fast-conn-open-in-place fast rec-addr (nat-to-u32-clamped wire-len)
+      let _ = hold-bytes buf rec.ok
       if eq-u8 rec.ok 0 then
         (False, True, acc, bytes/new 0)
         else if eq-u8 rec.inner-type 23 then do
           plain <- read-ptr-bytes rec.addr (u32-to-nat rec.payload-len)
-          let _ = hold-bytes rec-buf (bytes/len plain)
+          let _ = hold-bytes buf (bytes/len plain)
           decrypt-tls-loop fast buf (off + wire-len) (Cons plain acc)
         else if eq-u8 rec.inner-type 21 then
           (True, True, acc, bytes/new 0)
