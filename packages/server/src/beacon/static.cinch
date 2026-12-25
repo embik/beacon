@@ -44,7 +44,8 @@ resolve-safe-path cfg raw-path =
   let bs = string/to-bytes raw-path in
   if has-unsafe-bytes bs 0 then
     None
-  else if string/has-substring raw-path ".." then
+  -- string/has-substring takes (needle, text); reject parent segments before joining.
+  else if string/has-substring ".." raw-path then
     None
   else
     let cleaned = http/clean-path raw-path in
@@ -67,10 +68,12 @@ match-cache-control rules req-path = case rules of
     else
       match-cache-control rest req-path
 
+-- RFC 9110 If-None-Match: match "*", exact ETag, or a comma-separated list containing it.
+-- Note: string/has-substring takes (needle, text).
 etag-matches: Option String -> String -> Bool
 etag-matches inm etag = case inm of
   None -> False
-  Some hdr -> hdr == "*" || hdr == etag || string/has-substring hdr etag
+  Some hdr -> hdr == "*" || hdr == etag || string/has-substring etag hdr
 
 format-http-date: Option CoarseClockCache -> U64 -> [MVar] String
 format-http-date mclock unix-sec = case mclock of
