@@ -28,7 +28,8 @@ import net/http/v2/frame as h2-frame
 import net/http/priority as prio
 import net/http/v2/stream as h2-stream
 import net/tls/fast as tls-fast
-import prim/atomic (raw-load-u8)
+import prim/atomic (raw-load-u8, raw-store-u8, raw-store-u32)
+import prim/sys/io/linux as sys-linux
 import text/http as http
 
 export listen-and-serve-uring-tls, listen-and-serve-uring-plain
@@ -720,10 +721,80 @@ reactor-loop rx listen-fd tls-opt st-cfg mclock max-conns tx-scratch tx-cap cqe-
       next-conns <- process-cqes rx listen-fd tls-opt st-cfg mclock max-conns tx-scratch tx-cap cqe-buf 0 n conns
       reactor-loop rx listen-fd tls-opt st-cfg mclock max-conns tx-scratch tx-cap cqe-buf next-conns
 
-run-uring-worker: Option tls/Config -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-run-uring-worker tls-opt port max-conns st-cfg =
-  case linux/tcp-listen-reuseport (nat-to-u16-clamped port) 512 of
-    Err _ -> Err "uring server: failed to bind SO_REUSEPORT listener"
+-- Parse one decimal IPv4 octet in [0, 255] starting at byte index `i`.
+parse-octet: Bytes -> Nat -> Nat -> Nat -> Option (U8, Nat)
+parse-octet bs i acc digits =
+  if i >= bytes/len bs then
+    if digits > 0 && acc <= 255 then Some (wrapping-u64-to-u8 (nat-to-u64-clamped acc), i) else None
+  else
+    let b = bytes/get-u8 bs i in
+    if ge-u8 b 48 && le-u8 b 57 then
+      let d = u8-to-nat (wrapping-sub-u8 b 48) in
+      let nxt = acc * 10 + d in
+      if nxt > 255 || digits >= 3 then None
+      else parse-octet bs (i + 1) nxt (digits + 1)
+    else if digits > 0 && acc <= 255 then
+      Some (wrapping-u64-to-u8 (nat-to-u64-clamped acc), i)
+    else None
+
+-- Parse a dotted-quad IPv4 address (or "localhost") into its 4 network-order octets.
+parse-ipv4-host: String -> Option (U8, U8, U8, U8)
+parse-ipv4-host host =
+  let norm = if host == "localhost" then "127.0.0.1" else host in
+  let bs = string/to-bytes norm in
+  let n = bytes/len bs in
+  case parse-octet bs 0 0 0 of
+    None -> None
+    Some (a, i1) ->
+      if i1 >= n || ne-u8 (bytes/get-u8 bs i1) 46 then None
+      else case parse-octet bs (i1 + 1) 0 0 of
+        None -> None
+        Some (b, i2) ->
+          if i2 >= n || ne-u8 (bytes/get-u8 bs i2) 46 then None
+          else case parse-octet bs (i2 + 1) 0 0 of
+            None -> None
+            Some (c, i3) ->
+              if i3 >= n || ne-u8 (bytes/get-u8 bs i3) 46 then None
+              else case parse-octet bs (i3 + 1) 0 0 of
+                None -> None
+                Some (d, i4) -> if i4 == n then Some (a, b, c, d) else None
+
+-- Bind a non-blocking SO_REUSEPORT IPv4 TCP socket to the exact configured host:port.
+-- Each worker creates its own listener so the kernel distributes accepts across cores.
+bind-tcp-reuseport-host: String -> U16 -> I32 -> [IO, MVar] Result String Fd
+bind-tcp-reuseport-host host port backlog = case parse-ipv4-host host of
+  None -> Err (string/concat "uring server: server.host must be an IPv4 address or localhost: " host)
+  Some (a, b, c, d) -> do
+    let scratch-buf = bytes/new 32
+    let scratch = bytes/bytes-data scratch-buf
+    let one-addr = scratch
+    let sa-addr = wrapping-add-i64 scratch 16
+    _ <- raw-store-u32 one-addr 1
+    -- Populate AF_INET + big-endian port, then write the 4 IPv4 octets into sin_addr.
+    _ <- linux/write-sockaddr-in-any sa-addr port
+    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 4) a
+    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 5) b
+    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 6) c
+    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 7) d
+    let stype = bit-or-i64 (bit-or-i64 sys-linux/sock-stream sys-linux/sock-nonblock) sys-linux/sock-cloexec
+    fd <- sys-linux/socket sys-linux/af-inet stype 0
+    res <- if sys-linux/is-err fd then Err "uring server: socket() failed"
+      else do
+        r1 <- sys-linux/setsockopt fd sys-linux/sol-socket sys-linux/so-reuseaddr one-addr 4
+        r2 <- sys-linux/setsockopt fd sys-linux/sol-socket sys-linux/so-reuseport one-addr 4
+        r3 <- sys-linux/setsockopt fd sys-linux/ipproto-tcp sys-linux/tcp-nodelay one-addr 4
+        r4 <- sys-linux/bind fd sa-addr 16
+        r5 <- if sys-linux/is-err r4 then r4 else sys-linux/listen fd (i32-to-i64 backlog)
+        if sys-linux/is-err r1 || sys-linux/is-err r2 || sys-linux/is-err r3 || sys-linux/is-err r4 || sys-linux/is-err r5 then do
+            _ <- sys-linux/close fd
+            Err (string/concat "uring server: failed to bind listener on " host)
+          else Ok (Fd (wrapping-i64-to-i32 fd))
+    hold-bytes scratch-buf res
+
+run-uring-worker: Option tls/Config -> String -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+run-uring-worker tls-opt host port max-conns st-cfg =
+  case bind-tcp-reuseport-host host (nat-to-u16-clamped port) 512 of
+    Err msg -> Err msg
     Ok listen-fd -> case linux/new 2048 of
       Err _ -> Err "uring server: failed to initialize io_uring"
       Ok rx -> do
@@ -739,27 +810,27 @@ run-uring-worker tls-opt port max-conns st-cfg =
         res
 
 #[diverges]
-fork-uring-workers: Nat -> Option tls/Config -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-fork-uring-workers remaining tls-opt port per-worker-conns st-cfg =
+fork-uring-workers: Nat -> Option tls/Config -> String -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+fork-uring-workers remaining tls-opt host port per-worker-conns st-cfg =
   if remaining <= 1 then
-    run-uring-worker tls-opt port per-worker-conns st-cfg
+    run-uring-worker tls-opt host port per-worker-conns st-cfg
   else do
     pid <- c-fork
     if eq-i32 pid 0 then
-      run-uring-worker tls-opt port per-worker-conns st-cfg
+      run-uring-worker tls-opt host port per-worker-conns st-cfg
       else
-        fork-uring-workers (nat/saturating-sub remaining 1) tls-opt port per-worker-conns st-cfg
+        fork-uring-workers (nat/saturating-sub remaining 1) tls-opt host port per-worker-conns st-cfg
 
-listen-and-serve-uring: Option tls/Config -> Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-listen-and-serve-uring tls-opt port workers max-conns st-cfg =
+listen-and-serve-uring: Option tls/Config -> String -> Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+listen-and-serve-uring tls-opt host port workers max-conns st-cfg =
   let per-worker = if workers == 0 then max-conns else (max-conns + workers - 1) / workers in
   let capped = if per-worker == 0 then 1 else per-worker in
-  fork-uring-workers workers tls-opt port capped st-cfg
+  fork-uring-workers workers tls-opt host port capped st-cfg
 
-listen-and-serve-uring-tls: tls/Config -> Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-listen-and-serve-uring-tls tls-cfg port workers max-conns st-cfg =
-  listen-and-serve-uring (Some tls-cfg) port workers max-conns st-cfg
+listen-and-serve-uring-tls: tls/Config -> String -> Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+listen-and-serve-uring-tls tls-cfg host port workers max-conns st-cfg =
+  listen-and-serve-uring (Some tls-cfg) host port workers max-conns st-cfg
 
-listen-and-serve-uring-plain: Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
-listen-and-serve-uring-plain port workers max-conns st-cfg =
-  listen-and-serve-uring None port workers max-conns st-cfg
+listen-and-serve-uring-plain: String -> Nat -> Nat -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
+listen-and-serve-uring-plain host port workers max-conns st-cfg =
+  listen-and-serve-uring None host port workers max-conns st-cfg

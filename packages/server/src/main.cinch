@@ -63,7 +63,7 @@ run-server cfg =
                   (Cons " (h2, http/1.1; root: "
                   (Cons st.root
                   (Cons ")" Nil))))))))
-                res <- listen-and-serve-uring-tls tls-cfg srv.port srv.workers srv.max-connections st
+                res <- listen-and-serve-uring-tls tls-cfg srv.host srv.port srv.workers srv.max-connections st
                 case res of
                   Ok _ -> 0
                   Err err -> do
@@ -78,7 +78,7 @@ run-server cfg =
               (Cons " (root: "
               (Cons st.root
               (Cons ")" Nil))))))))
-            res <- listen-and-serve-uring-plain srv.port srv.workers srv.max-connections st
+            res <- listen-and-serve-uring-plain srv.host srv.port srv.workers srv.max-connections st
             case res of
               Ok _ -> 0
               Err err -> do
