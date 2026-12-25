@@ -188,9 +188,38 @@ handle-resolved: StaticConfig -> Option CoarseClockCache -> Bool -> String -> Pa
 handle-resolved cfg mclock is-tls req-path target head-only inm =
   serve-canonical-file cfg mclock is-tls req-path target head-only inm
 
+has-control-byte: Bytes -> Nat -> Bool
+has-control-byte bs i =
+  if i >= bytes/len bs then False
+  else
+    let b = bytes/get-u8 bs i in
+    if lt-u8 b 32 || eq-u8 b 127 then True
+    else has-control-byte bs (i + 1)
+
+replace-control-bytes: Bytes -> Bytes -> Nat -> Bytes
+replace-control-bytes src dst i =
+  if i >= bytes/len src then dst
+  else
+    let b = bytes/get-u8 src i in
+    let clean = if lt-u8 b 32 || eq-u8 b 127 then 63 else b in
+    let _ = if i < bytes/len dst then bytes/set-u8 dst i clean else () in
+    replace-control-bytes src dst (i + 1)
+
+-- Replace ASCII control bytes (< 0x20 or 0x7F) with '?' so client input cannot
+-- inject fake log lines (\r/\n) or terminal escape sequences (\x1b).
+sanitize-log-field: String -> String
+sanitize-log-field s =
+  let bs = string/to-bytes s in
+  if not (has-control-byte bs 0) then s
+  else
+    let out = replace-control-bytes bs (bytes/new (bytes/len bs)) 0 in
+    case string/from-bytes out of
+      Some clean -> clean
+      None -> "?"
+
 format-access-line: String -> String -> Nat -> String
 format-access-line method req-path status =
-  string/concat-all (Cons method (Cons " " (Cons req-path (Cons " -> " (Cons (string/from-nat status) (Cons "\n" Nil))))))
+  string/concat-all (Cons (sanitize-log-field method) (Cons " " (Cons (sanitize-log-field req-path) (Cons " -> " (Cons (string/from-nat status) (Cons "\n" Nil))))))
 
 handle-static-parts: StaticConfig -> Option CoarseClockCache -> Bool -> String -> String -> Option String -> [IO, MVar] (http/WireResponse, String)
 handle-static-parts cfg mclock is-tls method req-path inm =
