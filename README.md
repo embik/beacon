@@ -23,7 +23,7 @@ A static file HTTP/1.1 and HTTP/2 (TLS 1.3) server written in Cinch, structured 
 
 ## Build, Check, and Run
 
-Requires `cinch-seed` (with `CINCH_BASE` pointing at Cinch's stdlib) and `clang`.
+Requires the stage0 seed compiler for `cinch` (with `CINCH_BASE` pointing at Cinch's stdlib) and `clang`. Given how fast `cinch` is evolving, there's a good chance these make targets won't work for you, sorry!
 
 ```sh
 make check   # typecheck + uncapped ConnLifecycleMachine model check
