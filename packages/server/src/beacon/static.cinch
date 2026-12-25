@@ -68,12 +68,68 @@ match-cache-control rules req-path = case rules of
     else
       match-cache-control rest req-path
 
--- RFC 9110 If-None-Match: match "*", exact ETag, or a comma-separated list containing it.
--- Note: string/has-substring takes (needle, text).
+is-ows: U8 -> Bool
+is-ows b = eq-u8 b 32 || eq-u8 b 9
+
+trim-start: Bytes -> Nat -> Nat
+trim-start bs i =
+  if i >= bytes/len bs then i
+  else if is-ows (bytes/get-u8 bs i) then trim-start bs (i + 1)
+  else i
+
+trim-end: Bytes -> Nat -> Nat -> Nat
+trim-end bs start stop =
+  if stop <= start then start
+  else if stop <= bytes/len bs && is-ows (bytes/get-u8 bs (stop - 1)) then trim-end bs start (stop - 1)
+  else stop
+
+-- Compare one trimmed If-None-Match token against `etag` using RFC 9110 §8.8.3.2
+-- weak comparison (stripping an optional leading "W/" weak indicator).
+etag-token-eq: Bytes -> Nat -> Nat -> Bytes -> Bool
+etag-token-eq bs start stop etag-bs =
+  let s0 = if start + 2 <= stop && start + 1 < bytes/len bs
+             && eq-u8 (bytes/get-u8 bs start) 87
+             && eq-u8 (bytes/get-u8 bs (start + 1)) 47
+           then start + 2 else start in
+  let tok-len = if s0 <= stop then stop - s0 else 0 in
+  let elen = bytes/len etag-bs in
+  if tok-len /= elen then False
+  else etag-bytes-eq bs s0 etag-bs 0 elen
+
+etag-bytes-eq: Bytes -> Nat -> Bytes -> Nat -> Nat -> Bool
+etag-bytes-eq a aoff b boff rem =
+  if rem == 0 then True
+  else if aoff >= bytes/len a || boff >= bytes/len b then False
+  else if ne-u8 (bytes/get-u8 a aoff) (bytes/get-u8 b boff) then False
+  else etag-bytes-eq a (aoff + 1) b (boff + 1) (rem - 1)
+
+-- Walk comma-separated entity-tags (respecting quoted strings) per RFC 9110 §13.1.2.
+scan-inm-list: Bytes -> Nat -> Nat -> Bool -> Bytes -> Bool
+scan-inm-list bs tok-start i in-quote etag-bs =
+  let n = bytes/len bs in
+  if i >= n then
+    let s = trim-start bs tok-start in
+    let e = trim-end bs s n in
+    (e == s + 1 && s < n && eq-u8 (bytes/get-u8 bs s) 42) || etag-token-eq bs s e etag-bs
+  else
+    let b = bytes/get-u8 bs i in
+    if eq-u8 b 34 then
+      scan-inm-list bs tok-start (i + 1) (not in-quote) etag-bs
+    else if not in-quote && eq-u8 b 44 then
+      let s = trim-start bs tok-start in
+      let e = trim-end bs s i in
+      if (e == s + 1 && s < n && eq-u8 (bytes/get-u8 bs s) 42) || etag-token-eq bs s e etag-bs then True
+      else scan-inm-list bs (i + 1) (i + 1) False etag-bs
+    else
+      scan-inm-list bs tok-start (i + 1) in-quote etag-bs
+
+-- RFC 9110 §13.1.2 If-None-Match: match "*", exact ETag, or weak W/ ETag in a comma list.
 etag-matches: Option String -> String -> Bool
 etag-matches inm etag = case inm of
   None -> False
-  Some hdr -> hdr == "*" || hdr == etag || string/has-substring etag hdr
+  Some hdr ->
+    if hdr == "*" || hdr == etag then True
+    else scan-inm-list (string/to-bytes hdr) 0 0 False (string/to-bytes etag)
 
 format-http-date: Option CoarseClockCache -> U64 -> [MVar] String
 format-http-date mclock unix-sec = case mclock of
