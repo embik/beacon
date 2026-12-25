@@ -1,11 +1,12 @@
--- Minimal stdout/stderr line writers over `Prim.Sys`.
+-- Minimal stdout/stderr writers over `Prim.Sys` with batched access-log flushing.
 
 import data/bytes as bytes
+import data/list (List, Nil, Cons)
 import data/result
 import data/string as string
 import prim/sys as sys
 
-export log-info, log-error
+export log-info, log-error, log-write-batch
 
 write-fd: I64 -> String -> [IO] Unit
 write-fd fd msg = do
@@ -19,3 +20,12 @@ log-info msg = write-fd 1 msg
 
 log-error: String -> [IO] Unit
 log-error msg = write-fd 2 msg
+
+-- Flush a batch of already-newline-terminated access log lines in one write(1) syscall.
+log-write-batch: List String -> [IO] Unit
+log-write-batch lines = case lines of
+  Nil -> ()
+  _ -> do
+    let bs = string/to-bytes (string/concat-all lines)
+    _ <- ignore (sys/write 1 bs 0 (bytes/len-i64 bs))
+    ()

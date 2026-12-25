@@ -146,16 +146,22 @@ handle-resolved cfg mclock is-tls req-path target head-only inm = do
           serve-index cfg mclock is-tls req-path (path/join target (path/from-string cfg.index)) head-only inm
       _ -> apply-security-headers is-tls (http/response-error http/status-forbidden "403 forbidden")
 
-handle-static-parts: StaticConfig -> Option CoarseClockCache -> Bool -> String -> String -> Option String -> [IO, MVar] http/WireResponse
+format-access-line: String -> String -> Nat -> String
+format-access-line method req-path status =
+  string/concat-all (Cons method (Cons " " (Cons req-path (Cons " -> " (Cons (string/from-nat status) (Cons "\n" Nil))))))
+
+handle-static-parts: StaticConfig -> Option CoarseClockCache -> Bool -> String -> String -> Option String -> [IO, MVar] (http/WireResponse, String)
 handle-static-parts cfg mclock is-tls method req-path inm =
   if method == http/method-get || method == http/method-head then
     let head-only = method == http/method-head in
     case resolve-safe-path cfg req-path of
-      None -> apply-security-headers is-tls (http/response-error http/status-bad-request "400 bad request")
+      None ->
+        let resp = apply-security-headers is-tls (http/response-error http/status-bad-request "400 bad request") in
+        (resp, format-access-line method req-path (http/resp-status resp))
       Some target -> do
         resp <- handle-resolved cfg mclock is-tls req-path target head-only inm
-        log-info (string/concat-all (Cons method (Cons " " (Cons req-path (Cons " -> " (Cons (string/from-nat (http/resp-status resp)) Nil))))))
-        resp
+        (resp, format-access-line method req-path (http/resp-status resp))
   else
     let r = http/response-error http/status-method-not-allowed "405 method not allowed" in
-    apply-security-headers is-tls (http/resp-with-header r "Allow" "GET, HEAD")
+    let resp = apply-security-headers is-tls (http/resp-with-header r "Allow" "GET, HEAD") in
+    (resp, format-access-line method req-path (http/resp-status resp))
