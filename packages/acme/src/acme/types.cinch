@@ -1,10 +1,9 @@
 -- ACME (RFC 8555) domain types for Beacon.
--- Milestone 1 defines the public data contract; Milestone 2 implements the protocol.
 
 import data/bool
-import data/bytes
-import data/list
-import data/string
+import data/bytes as bytes
+import data/list (List, Nil, Cons)
+import data/string as string
 
 export AcmeConfig (..), acme-config-default
 export ChallengeKind (..), AcmeError (..), acme-error-message
@@ -38,9 +37,9 @@ data AcmeError
 
 acme-error-message: AcmeError -> String
 acme-error-message err = case err of
-  AcmeNotImplemented msg -> string-concat "acme: not implemented: " msg
-  AcmeInvalidConfig msg -> string-concat "acme: invalid config: " msg
-  AcmeProtocolError msg -> string-concat "acme: protocol error: " msg
+  AcmeNotImplemented msg -> string/concat "acme: not implemented: " msg
+  AcmeInvalidConfig msg -> string/concat "acme: invalid config: " msg
+  AcmeProtocolError msg -> string/concat "acme: protocol error: " msg
 
 data CertBundle = {
   cert-pem: Bytes,

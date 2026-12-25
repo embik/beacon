@@ -7,11 +7,11 @@ import beacon/log
 import beacon/tls
 import beacon/uring
 import data/bool
-import data/list
-import data/nat
-import data/result
-import data/string
-import effect/process
+import data/list (List, Nil, Cons)
+import data/nat as nat
+import data/result (Result, Ok, Err)
+import data/string as string
+import effect/process as process
 
 data CliAction
   | CliShowHelp: CliAction
@@ -27,10 +27,10 @@ parse-args args = case args of
     else if arg == "-c" || arg == "--config" then
       case rest of
         Nil -> CliError "missing path after --config"
-        Cons path Nil -> CliRun path
+        Cons cfg-path Nil -> CliRun cfg-path
         Cons _ _ -> CliError "unexpected extra arguments after --config <path>"
     else
-      CliError (string-concat "unknown argument: " arg)
+      CliError (string/concat "unknown argument: " arg)
 
 usage-text: String
 usage-text = "usage: beacon [--config <path>] [--help]"
@@ -55,11 +55,11 @@ run-server cfg =
                 log-error msg
                 1
               Ok tls-cfg -> do
-                log-info (string-concat-all
+                log-info (string/concat-all
                   (Cons "beacon listening on https://"
                   (Cons srv.host
                   (Cons ":"
-                  (Cons (string-from-nat srv.port)
+                  (Cons (string/from-nat srv.port)
                   (Cons " (h2, http/1.1; root: "
                   (Cons st.root
                   (Cons ")" Nil))))))))
@@ -70,11 +70,11 @@ run-server cfg =
                     log-error err
                     1
           else do
-            log-info (string-concat-all
+            log-info (string/concat-all
               (Cons "beacon listening on http://"
               (Cons srv.host
               (Cons ":"
-              (Cons (string-from-nat srv.port)
+              (Cons (string/from-nat srv.port)
               (Cons " (root: "
               (Cons st.root
               (Cons ")" Nil))))))))
@@ -87,7 +87,7 @@ run-server cfg =
 
 main: [IO, MVar] Int
 main = do
-  args-res <- process-args
+  args-res <- process/args
   case args-res of
     Err _ -> do
       log-error "beacon: failed to read process arguments"
@@ -98,7 +98,7 @@ main = do
           log-info usage-text
           0
         CliError msg -> do
-          log-error (string-concat "beacon: " msg)
+          log-error (string/concat "beacon: " msg)
           log-error usage-text
           2
         CliRun cfg-path -> do

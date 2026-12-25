@@ -1,10 +1,10 @@
 -- MIME Content-Type resolution for static files using `Text.Mime`.
 
-import data/bytes
-import data/option
-import data/path
-import data/string
-import text/mime
+import data/bytes as bytes
+import data/option (Option, Some, None)
+import data/path as path
+import data/string as string
+import text/mime as mime
 
 export content-type-for-path
 
@@ -22,17 +22,17 @@ font-mime-for-ext ext =
 
 content-type-for-path: String -> String
 content-type-for-path file-path =
-  let ext = path-extname (path-from-string file-path) in
-  if string-byte-length ext == 0 then
+  let ext = path/extname (path/from-string file-path) in
+  if string/byte-length ext == 0 then
     default-content-type
   else
     case font-mime-for-ext ext of
       Some ct -> ct
       None ->
-        let resolved = mime-registry-type (string-to-bytes ext) mime-registry-default in
-        if bytes-len resolved == 0 then
+        let resolved = mime/mime-registry-type (string/to-bytes ext) mime/registry-default in
+        if bytes/len resolved == 0 then
           default-content-type
         else
-          case string-from-bytes resolved of
+          case string/from-bytes resolved of
             Some ct -> ct
             None -> default-content-type

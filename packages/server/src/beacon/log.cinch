@@ -1,17 +1,18 @@
 -- Minimal stdout/stderr line writers over `Prim.Sys`.
 
-import data/bytes
+import data/bytes as bytes
 import data/result
-import data/string
-import prim/sys
+import data/string as string
+import prim/sys as sys
 
 export log-info, log-error
 
 write-fd: I64 -> String -> [IO] Unit
 write-fd fd msg = do
-  let line = string-concat msg "\n"
-  let bs = string-to-bytes line
-  ignore (sys-write fd bs 0 (bytes-len-i64 bs))
+  let line = string/concat msg "\n"
+  let bs = string/to-bytes line
+  _ <- ignore (sys/write fd bs 0 (bytes/len-i64 bs))
+  ()
 
 log-info: String -> [IO] Unit
 log-info msg = write-fd 1 msg

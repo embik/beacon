@@ -1,19 +1,17 @@
 -- ACME (RFC 8555) client stub.
--- Milestone 2 will implement directory discovery, JWS account registration,
--- HTTP-01 / TLS-ALPN-01 challenge fulfillment, CSR generation, and certificate caching.
 
 import acme/types
 import data/bool
-import data/list
-import data/result
-import data/string
+import data/list (List, Nil, Cons)
+import data/result (Result, Ok, Err)
+import data/string as string
 
 export acme-validate-config, acme-ensure-certificate
 
 acme-validate-config: AcmeConfig -> Result AcmeError Unit
 acme-validate-config cfg =
   if cfg.enabled then
-    if string-byte-length cfg.directory-url == 0 then
+    if string/byte-length cfg.directory-url == 0 then
       Err (AcmeInvalidConfig "acme.directory_url must not be empty")
     else
       case cfg.domains of
