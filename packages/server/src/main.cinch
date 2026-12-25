@@ -9,8 +9,10 @@ import beacon/uring
 import data/bool
 import data/list (List, Nil, Cons)
 import data/nat as nat
+import data/path as path
 import data/result (Result, Ok, Err)
 import data/string as string
+import effect/file as file
 import effect/process as process
 
 data CliAction
@@ -47,43 +49,51 @@ run-server cfg =
         1
       else do
         let srv = cfg.server
-        let st = cfg.static
-        if cfg.tls.enabled then do
-            tls-res <- load-server-tls-config cfg.tls
-            case tls-res of
-              Err msg -> do
-                log-error msg
-                1
-              Ok tls-cfg -> do
+        -- Resolve static.root to an absolute canonical path once at startup
+        -- so per-request symlink confinement checks compare canonical prefixes.
+        root-res <- file/fs-canonicalize (path/from-string cfg.static.root)
+        case root-res of
+          Err _ -> do
+            log-error (string/concat "beacon: static.root cannot be resolved: " cfg.static.root)
+            1
+          Ok canon-root -> do
+            let st = StaticConfig { ..cfg.static, root = path/to-string canon-root }
+            if cfg.tls.enabled then do
+                tls-res <- load-server-tls-config cfg.tls
+                case tls-res of
+                  Err msg -> do
+                    log-error msg
+                    1
+                  Ok tls-cfg -> do
+                    log-info (string/concat-all
+                      (Cons "beacon listening on https://"
+                      (Cons srv.host
+                      (Cons ":"
+                      (Cons (string/from-nat srv.port)
+                      (Cons " (h2, http/1.1; root: "
+                      (Cons st.root
+                      (Cons ")" Nil))))))))
+                    res <- listen-and-serve-uring-tls tls-cfg srv.host srv.port srv.workers srv.max-connections st
+                    case res of
+                      Ok _ -> 0
+                      Err err -> do
+                        log-error err
+                        1
+              else do
                 log-info (string/concat-all
-                  (Cons "beacon listening on https://"
+                  (Cons "beacon listening on http://"
                   (Cons srv.host
                   (Cons ":"
                   (Cons (string/from-nat srv.port)
-                  (Cons " (h2, http/1.1; root: "
+                  (Cons " (root: "
                   (Cons st.root
                   (Cons ")" Nil))))))))
-                res <- listen-and-serve-uring-tls tls-cfg srv.host srv.port srv.workers srv.max-connections st
+                res <- listen-and-serve-uring-plain srv.host srv.port srv.workers srv.max-connections st
                 case res of
                   Ok _ -> 0
                   Err err -> do
                     log-error err
                     1
-          else do
-            log-info (string/concat-all
-              (Cons "beacon listening on http://"
-              (Cons srv.host
-              (Cons ":"
-              (Cons (string/from-nat srv.port)
-              (Cons " (root: "
-              (Cons st.root
-              (Cons ")" Nil))))))))
-            res <- listen-and-serve-uring-plain srv.host srv.port srv.workers srv.max-connections st
-            case res of
-              Ok _ -> 0
-              Err err -> do
-                log-error err
-                1
 
 main: [IO, MVar] Int
 main = do
