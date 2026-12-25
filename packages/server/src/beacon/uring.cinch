@@ -25,6 +25,7 @@ import net/http/hpack/codec as hpack
 import net/http/types (hdr-method, hdr-path)
 import net/http/v2/conn as h2
 import net/http/v2/frame as h2-frame
+import net/http/priority as prio
 import net/http/v2/stream as h2-stream
 import net/tls/fast as tls-fast
 import prim/atomic (raw-load-u8)
@@ -266,29 +267,10 @@ hpack-write-header-list enc pairs tx-buf pos cap = case pairs of
       p2 <- hpack-write-pair enc kb vb tx-buf pos cap
       hpack-write-header-list enc rest tx-buf p2 cap
 
-#[diverges]
-write-h2-data-frames: U32 -> Bytes -> Nat -> Nat -> Bytes -> U32 -> U32 -> [MVar] U32
-write-h2-data-frames sid body off total tx-buf pos cap =
-  if off >= total then pos
-  else
-    let rem = total - off in
-    let chunk = if rem > 16384 then 16384 else rem in
-    let need = wrapping-add-u32 (nat-to-u32-clamped chunk) h2-frame/header-len in
-    if lt-u32 (saturating-sub-u32 cap pos) need then pos
-    else do
-      let payload-pos = wrapping-add-u32 pos h2-frame/header-len
-      let payload-pos-nat = u32-to-nat payload-pos
-      let _ = (if payload-pos-nat + chunk <= bytes/len tx-buf && off + chunk <= bytes/len body then bytes/copy-range tx-buf body payload-pos-nat off chunk else ())
-      let is-last = off + chunk >= total
-      let flags = if is-last then h2-frame/flag-end-stream else 0
-      let payload-addr = wrapping-add-i64 (bytes/bytes-data tx-buf) (u32-to-i64 payload-pos)
-      _ <- h2-frame/frame-write-headroom-raw payload-addr h2-frame/frame-data flags sid (nat-to-u32-clamped chunk)
-      let _ = hold-bytes tx-buf (hold-bytes body ())
-      let next-pos = wrapping-add-u32 payload-pos (nat-to-u32-clamped chunk)
-      write-h2-data-frames sid body (off + chunk) total tx-buf next-pos cap
-
-h2-send-response-full: h2/Conn -> U32 -> http/WireResponse -> Bytes -> U32 -> U32 -> [MVar] U32
-h2-send-response-full h2 sid resp tx-buf tx-pos tx-cap = do
+-- Emit full HPACK HEADERS frame and queue body through h2's flow-control scheduler.
+-- Pin `body` in `pending` until `drain-h2-tls` finishes sending all DATA frames.
+h2-send-response-full: h2/Conn -> U32 -> http/WireResponse -> Bytes -> U32 -> U32 -> HashMap Nat Bytes -> [MVar] (U32, HashMap Nat Bytes)
+h2-send-response-full h2 sid resp tx-buf tx-pos tx-cap pending = do
   let body = http/resp-body resp
   let body-len = bytes/len body
   let hdr-payload-pos = wrapping-add-u32 tx-pos h2-frame/header-len
@@ -305,52 +287,75 @@ h2-send-response-full h2 sid resp tx-buf tx-pos tx-cap = do
   let hdr-addr = wrapping-add-i64 (bytes/bytes-data tx-buf) (u32-to-i64 hdr-payload-pos)
   _ <- h2-frame/frame-write-headroom-raw hdr-addr h2-frame/frame-headers hflags sid hblock-len
   let _ = hold-bytes tx-buf ()
-  final-pos <- if body-len == 0 then p3
-    else write-h2-data-frames sid body 0 body-len tx-buf p3 tx-cap
   st <- h2/streams h2
-  _ <- h2-stream/stream-close st sid
-  final-pos
+  if body-len == 0 then do
+      _ <- h2-stream/stream-close st sid
+      (p3, pending)
+    else do
+      slot <- h2-stream/stream-lookup st sid
+      if eq-u32 slot h2-stream/slot-none then
+        (p3, pending)
+        else do
+          _ <- h2-stream/stream-slot-set-tx-pending st slot (bytes/bytes-data body) (nat-to-u32-clamped body-len)
+          ps <- h2/priority-sched h2
+          prio-val <- h2-stream/stream-slot-priority st slot
+          _ <- prio/prio-sched-enqueue ps slot prio-val
+          (p3, hash-map/insert-nat (u32-to-nat sid) body pending)
+
+release-if-done: h2/Conn -> U32 -> HashMap Nat Bytes -> [MVar] (HashMap Nat Bytes)
+release-if-done h2 sid pending = do
+  st <- h2/streams h2
+  slot <- h2-stream/stream-lookup st sid
+  if eq-u32 slot h2-stream/slot-none then
+    hash-map/delete-nat (u32-to-nat sid) pending
+    else do
+      rem <- h2-stream/stream-slot-tx-rem st slot
+      if eq-u32 rem 0 then
+        hash-map/delete-nat (u32-to-nat sid) pending
+        else pending
 
 #[diverges]
-drain-h2-tls: tls-fast/Conn -> h2/Conn -> Bytes -> U32 -> U32 -> List Bytes -> [MVar] (List Bytes, U32)
-drain-h2-tls fast h2 tx-buf tx-pos tx-cap acc = do
+drain-h2-tls: tls-fast/Conn -> h2/Conn -> Bytes -> U32 -> U32 -> List Bytes -> HashMap Nat Bytes -> [MVar] (List Bytes, U32, HashMap Nat Bytes)
+drain-h2-tls fast h2 tx-buf tx-pos tx-cap acc pending = do
   let wm = wrapping-sub-u32 tx-cap 32768
   if ge-u32 tx-pos wm then do
       chunk <- seal-tls-range fast tx-buf (u32-to-nat tx-pos)
-      drain-h2-tls fast h2 tx-buf 0 tx-cap (Cons chunk acc)
+      drain-h2-tls fast h2 tx-buf 0 tx-cap (Cons chunk acc) pending
     else do
       wr <- h2/flush-data h2 16384 (bytes/bytes-data tx-buf) tx-pos tx-cap
       let _ = hold-bytes tx-buf wr.tx-pos
       if eq-u32 wr.tx-pos tx-pos then
-        (acc, tx-pos)
-        else
-          drain-h2-tls fast h2 tx-buf wr.tx-pos tx-cap acc
+        (acc, tx-pos, pending)
+        else do
+          pending2 <- release-if-done h2 wr.stream-id pending
+          drain-h2-tls fast h2 tx-buf wr.tx-pos tx-cap acc pending2
 
-finish-h2-tls: tls-fast/Conn -> h2/Conn -> Bytes -> U32 -> U32 -> List Bytes -> [MVar] Bytes
-finish-h2-tls fast h2 tx-buf tx-pos tx-cap out-acc = do
-  (acc2, final-pos) <- drain-h2-tls fast h2 tx-buf tx-pos tx-cap out-acc
+finish-h2-tls: tls-fast/Conn -> h2/Conn -> Bytes -> U32 -> U32 -> List Bytes -> HashMap Nat Bytes -> [MVar] (Bytes, HashMap Nat Bytes)
+finish-h2-tls fast h2 tx-buf tx-pos tx-cap out-acc pending = do
+  (acc2, final-pos, pending2) <- drain-h2-tls fast h2 tx-buf tx-pos tx-cap out-acc pending
   acc3 <- if gt-u32 final-pos 0 then do
       tail-wire <- seal-tls-range fast tx-buf (u32-to-nat final-pos)
       Cons tail-wire acc2
     else acc2
-  case acc3 of
-    Nil -> bytes/new 0
-    Cons single Nil -> single
-    _ -> bytes-build/concat (reverse-list acc3 Nil)
+  let wire = case acc3 of
+        Nil -> bytes/new 0
+        Cons single Nil -> single
+        _ -> bytes-build/concat (reverse-list acc3 Nil)
+  (wire, pending2)
 
 -- Feed H2 plaintext buffer and seal outgoing frames directly from tx-buf into TLS wire bytes.
 #[diverges]
-step-h2-tls: StaticConfig -> Option CoarseClockCache -> tls-fast/Conn -> h2/Conn -> Bytes -> U32 -> U32 -> Bytes -> U32 -> U32 -> List Bytes -> List String -> [IO, MVar] (Bool, Bytes, Bytes)
-step-h2-tls st-cfg mclock fast h2 rx-buf rx-off rx-len tx-buf tx-pos tx-cap out-acc log-acc =
+step-h2-tls: StaticConfig -> Option CoarseClockCache -> tls-fast/Conn -> h2/Conn -> Bytes -> U32 -> U32 -> Bytes -> U32 -> U32 -> List Bytes -> List String -> HashMap Nat Bytes -> [IO, MVar] (Bool, Bytes, Bytes, HashMap Nat Bytes)
+step-h2-tls st-cfg mclock fast h2 rx-buf rx-off rx-len tx-buf tx-pos tx-cap out-acc log-acc pending =
   if ge-u32 rx-off rx-len then do
     log-write-batch (reverse-list log-acc Nil)
-    out <- finish-h2-tls fast h2 tx-buf tx-pos tx-cap out-acc
-    (True, bytes/new 0, out)
+    (out, pending2) <- finish-h2-tls fast h2 tx-buf tx-pos tx-cap out-acc pending
+    (True, bytes/new 0, out, pending2)
   else do
     let feed-wm = wrapping-sub-u32 tx-cap 65536
     if ge-u32 tx-pos feed-wm then do
         chunk <- seal-tls-range fast tx-buf (u32-to-nat tx-pos)
-        step-h2-tls st-cfg mclock fast h2 rx-buf rx-off rx-len tx-buf 0 tx-cap (Cons chunk out-acc) log-acc
+        step-h2-tls st-cfg mclock fast h2 rx-buf rx-off rx-len tx-buf 0 tx-cap (Cons chunk out-acc) log-acc pending
       else do
         fr <- h2/feed h2 (bytes/bytes-data rx-buf) rx-off rx-len (bytes/bytes-data tx-buf) tx-pos tx-cap
         let _ = hold-bytes rx-buf (hold-bytes tx-buf fr.fr-status)
@@ -360,27 +365,24 @@ step-h2-tls st-cfg mclock fast h2 rx-buf rx-off rx-len tx-buf tx-pos tx-cap out-
             (method, path, inm) <- extract-h2-headers (h2/decoded-hdrs-addr h2) (h2/decoded-text-addr h2) 0 hcnt "GET" "/" None
             (resp, log-line) <- handle-static-parts st-cfg mclock True method path inm
             let logs2 = Cons log-line log-acc
-            let body-len = bytes/len (http/resp-body resp)
-            let frame-overhead = ((body-len / 16384) + 2) * 16 + 1024
-            let need = nat-to-u32-clamped (body-len + frame-overhead)
             let avail = saturating-sub-u32 tx-cap fr.fr-tx-pos
-            if gt-u32 fr.fr-tx-pos 0 && lt-u32 avail need then do
+            if gt-u32 fr.fr-tx-pos 0 && lt-u32 avail 4096 then do
                 chunk <- seal-tls-range fast tx-buf (u32-to-nat fr.fr-tx-pos)
-                next-tx <- h2-send-response-full h2 fr.fr-stream-id resp tx-buf 0 tx-cap
+                (next-tx, pending2) <- h2-send-response-full h2 fr.fr-stream-id resp tx-buf 0 tx-cap pending
                 if eq-u32 fr.fr-consumed 0 then do
                     log-write-batch (reverse-list logs2 Nil)
-                    out <- finish-h2-tls fast h2 tx-buf next-tx tx-cap (Cons chunk out-acc)
-                    (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), out)
+                    (out, pending3) <- finish-h2-tls fast h2 tx-buf next-tx tx-cap (Cons chunk out-acc) pending2
+                    (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), out, pending3)
                   else
-                    step-h2-tls st-cfg mclock fast h2 rx-buf next-off rx-len tx-buf next-tx tx-cap (Cons chunk out-acc) logs2
+                    step-h2-tls st-cfg mclock fast h2 rx-buf next-off rx-len tx-buf next-tx tx-cap (Cons chunk out-acc) logs2 pending2
               else do
-                next-tx <- h2-send-response-full h2 fr.fr-stream-id resp tx-buf fr.fr-tx-pos tx-cap
+                (next-tx, pending2) <- h2-send-response-full h2 fr.fr-stream-id resp tx-buf fr.fr-tx-pos tx-cap pending
                 if eq-u32 fr.fr-consumed 0 then do
                     log-write-batch (reverse-list logs2 Nil)
-                    out <- finish-h2-tls fast h2 tx-buf next-tx tx-cap out-acc
-                    (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), out)
+                    (out, pending3) <- finish-h2-tls fast h2 tx-buf next-tx tx-cap out-acc pending2
+                    (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), out, pending3)
                   else
-                    step-h2-tls st-cfg mclock fast h2 rx-buf next-off rx-len tx-buf next-tx tx-cap out-acc logs2
+                    step-h2-tls st-cfg mclock fast h2 rx-buf next-off rx-len tx-buf next-tx tx-cap out-acc logs2 pending2
           else if eq-u32 fr.fr-status h2/feed-goaway || eq-u32 fr.fr-status h2/feed-error then do
             log-write-batch (reverse-list log-acc Nil)
             acc2 <- if gt-u32 fr.fr-tx-pos 0 then do
@@ -391,13 +393,13 @@ step-h2-tls st-cfg mclock fast h2 rx-buf rx-off rx-len tx-buf tx-pos tx-cap out-
                   Nil -> bytes/new 0
                   Cons single Nil -> single
                   _ -> bytes-build/concat (reverse-list acc2 Nil)
-            (False, bytes/new 0, out)
+            (False, bytes/new 0, out, hash-map/empty)
           else if eq-u32 fr.fr-status h2/feed-need-more || eq-u32 fr.fr-consumed 0 then do
             log-write-batch (reverse-list log-acc Nil)
-            out <- finish-h2-tls fast h2 tx-buf fr.fr-tx-pos tx-cap out-acc
-            (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), out)
+            (out, pending2) <- finish-h2-tls fast h2 tx-buf fr.fr-tx-pos tx-cap out-acc pending
+            (True, slice-bytes rx-buf (u32-to-nat next-off) (u32-to-nat rx-len), out, pending2)
           else
-            step-h2-tls st-cfg mclock fast h2 rx-buf next-off rx-len tx-buf fr.fr-tx-pos tx-cap out-acc log-acc
+            step-h2-tls st-cfg mclock fast h2 rx-buf next-off rx-len tx-buf fr.fr-tx-pos tx-cap out-acc log-acc pending
 
 -- Process HTTP/1.1 requests in plaintext buffer.
 #[diverges]
@@ -440,7 +442,7 @@ step-h1-plain st-cfg mclock is-tls buf out-acc log-acc =
 data ConnPhase
   | PhasePlain: Bytes -> ConnPhase
   | PhaseHandshake: tls-fast/Handshake -> ConnPhase
-  | PhaseH2: tls-fast/Conn -> h2/Conn -> Bytes -> ConnPhase
+  | PhaseH2: tls-fast/Conn -> h2/Conn -> Bytes -> HashMap Nat Bytes -> ConnPhase
   | PhaseH1: tls-fast/Conn -> Bytes -> ConnPhase
 
 data ConnSlot = {
@@ -458,7 +460,7 @@ destroy-phase: ConnPhase -> [IO, MVar] Unit
 destroy-phase ph = case ph of
   PhasePlain _ -> ()
   PhaseHandshake _ -> ()
-  PhaseH2 fast h2 _ -> do
+  PhaseH2 fast h2 _ _ -> do
     h2/destroy h2
     _ <- tls-fast/fast-conn-destroy fast
     ()
@@ -552,8 +554,8 @@ handle-accept rx tls-opt max-conns conns fd-raw =
           arm-recv rx slot
           hash-map/insert-nat (i32-to-nat fd-raw) slot conns
 
-handle-recv-h2: linux/Reactor -> StaticConfig -> Option CoarseClockCache -> Bytes -> U32 -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> tls-fast/Conn -> h2/Conn -> Bytes -> Bytes -> [IO, MVar] (HashMap Nat ConnSlot)
-handle-recv-h2 rx st-cfg mclock tx-scratch tx-cap conns key slot fast h2 h2-rx incoming = do
+handle-recv-h2: linux/Reactor -> StaticConfig -> Option CoarseClockCache -> Bytes -> U32 -> HashMap Nat ConnSlot -> Nat -> ConnSlot -> tls-fast/Conn -> h2/Conn -> Bytes -> HashMap Nat Bytes -> Bytes -> [IO, MVar] (HashMap Nat ConnSlot)
+handle-recv-h2 rx st-cfg mclock tx-scratch tx-cap conns key slot fast h2 h2-rx pending incoming = do
   let tls-buf = if bytes/len slot.slot-tls-in == 0 then incoming else bytes-build/concat (Cons slot.slot-tls-in (Cons incoming Nil))
   (ok, peer-closed, plain, tls-rem) <- decrypt-tls-records fast tls-buf
   if not ok then
@@ -562,10 +564,10 @@ handle-recv-h2 rx st-cfg mclock tx-scratch tx-cap conns key slot fast h2 h2-rx i
       finish-recv-slot rx conns key (ConnSlot { ..slot, slot-tls-in = tls-rem }) (not peer-closed) True
     else do
       let rx-comb = if bytes/len h2-rx == 0 then plain else bytes-build/concat (Cons h2-rx (Cons plain Nil))
-      (keep-open, h2-rem, out-wire) <- step-h2-tls st-cfg mclock fast h2 rx-comb 0 (nat-to-u32-clamped (bytes/len rx-comb)) tx-scratch 0 tx-cap Nil Nil
+      (keep-open, h2-rem, out-wire, pending2) <- step-h2-tls st-cfg mclock fast h2 rx-comb 0 (nat-to-u32-clamped (bytes/len rx-comb)) tx-scratch 0 tx-cap Nil Nil pending
       let s1 = ConnSlot
             { ..slot
-            , slot-phase = PhaseH2 fast h2 h2-rem
+            , slot-phase = PhaseH2 fast h2 h2-rem pending2
             , slot-tls-in = tls-rem
             }
       s2 <- enqueue-send rx s1 out-wire
@@ -621,10 +623,10 @@ handle-recv rx st-cfg mclock tx-scratch tx-cap conns fd-raw res =
                       pos <- h2/write-initial-settings h2 (bytes/bytes-data tx-scratch) 0 tx-cap
                       let _ = hold-bytes tx-scratch pos
                       settings-wire <- seal-tls-range fast tx-scratch (u32-to-nat pos)
-                      s2 <- enqueue-send rx (ConnSlot { ..s1, slot-phase = PhaseH2 fast h2 (bytes/new 0), slot-kernel = ck-active }) settings-wire
+                      s2 <- enqueue-send rx (ConnSlot { ..s1, slot-phase = PhaseH2 fast h2 (bytes/new 0) hash-map/empty, slot-kernel = ck-active }) settings-wire
                       if bytes/len app-data > 0 then do
-                          (keep-open, h2-rem, resp-wire) <- step-h2-tls st-cfg mclock fast h2 app-data 0 (nat-to-u32-clamped (bytes/len app-data)) tx-scratch 0 tx-cap Nil Nil
-                          let s3 = ConnSlot { ..s2, slot-phase = PhaseH2 fast h2 h2-rem }
+                          (keep-open, h2-rem, resp-wire, pending2) <- step-h2-tls st-cfg mclock fast h2 app-data 0 (nat-to-u32-clamped (bytes/len app-data)) tx-scratch 0 tx-cap Nil Nil hash-map/empty
+                          let s3 = ConnSlot { ..s2, slot-phase = PhaseH2 fast h2 h2-rem pending2 }
                           s4 <- enqueue-send rx s3 resp-wire
                           finish-recv-slot rx conns key s4 True keep-open
                         else
@@ -641,8 +643,8 @@ handle-recv rx st-cfg mclock tx-scratch tx-cap conns fd-raw res =
                           finish-recv-slot rx conns key s2 True True
                 else
                   finish-recv-slot rx conns key s1 True True
-          PhaseH2 fast h2 h2-rx ->
-            handle-recv-h2 rx st-cfg mclock tx-scratch tx-cap conns key slot fast h2 h2-rx incoming
+          PhaseH2 fast h2 h2-rx pending ->
+            handle-recv-h2 rx st-cfg mclock tx-scratch tx-cap conns key slot fast h2 h2-rx pending incoming
           PhaseH1 fast h1-rx ->
             handle-recv-h1 rx st-cfg mclock conns key slot fast h1-rx incoming
 
