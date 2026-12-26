@@ -159,6 +159,8 @@ conn-on-force-close ck =
 -- Formal state-machine model over the exact shipped kernel transitions above.
 -- ---------------------------------------------------------------------------
 
+-- Every `machine` action returns `Option ConnKernel` (None = disabled in this
+-- state), allowing Cinch's BFS checker to explore all reachable interleavings.
 m-accept-tls: ConnKernel -> Option ConnKernel
 m-accept-tls s =
   if stage-eq s.ck-stage StageFree then Some (conn-on-accept True) else None

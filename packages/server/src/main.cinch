@@ -95,6 +95,8 @@ run-server cfg =
                     log-error err
                     1
 
+-- Entry point carries `[IO, MVar]` because io_uring and Net.Tls.Fast use
+-- mutable DMA slabs (`MVar`) alongside OS I/O (`IO`).
 main: [IO, MVar] Int
 main = do
   args-res <- process/args

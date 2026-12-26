@@ -150,6 +150,8 @@ opt-bool field key def entries = case table-lookup key entries of
     toml/TBool b -> Ok b
     _ -> Err (ConfigInvalidField field "expected a boolean")
 
+-- Convert a TOML integer into Nat; the `n < 0` guard discharges Cinch's
+-- refinement precondition `(0 <= n)` required by `nat/from-int`.
 opt-nat: String -> String -> Nat -> List (String, toml/Value) -> Result ConfigError Nat
 opt-nat field key def entries = case table-lookup key entries of
   None -> Ok def
@@ -177,6 +179,8 @@ opt-string-list field key def entries = case table-lookup key entries of
     toml/TArray items -> parse-string-list field items
     _ -> Err (ConfigInvalidField field "expected an array of strings")
 
+-- Monadic Result sequencing helper for chaining config field decoders
+-- without deeply nested `case` expressions.
 bind-res: forall a b. Result ConfigError a -> (a -> Result ConfigError b) -> Result ConfigError b
 bind-res r f = case r of
   Err e -> Err e
@@ -296,6 +300,8 @@ parse-beacon-table entries =
       , acme = acme
       })))))))))
 
+-- Pure TOML parser (effect row []); separated from `load-beacon-config`
+-- so configuration validation can run without filesystem I/O.
 parse-beacon-config: String -> Result ConfigError BeaconConfig
 parse-beacon-config src = case toml/decode src of
   Err te -> Err (ConfigTomlError te)

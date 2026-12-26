@@ -12,6 +12,8 @@ export content-type-for-path
 default-content-type: String
 default-content-type = "application/octet-stream"
 
+-- Common web and font extensions matched directly to avoid HashMap lookup
+-- overhead in `mime/registry-default` on every static request.
 fast-mime-for-ext: String -> Option String
 fast-mime-for-ext ext =
   if ext == ".html" || ext == ".htm" then Some "text/html; charset=utf-8"
