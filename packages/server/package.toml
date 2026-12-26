@@ -11,6 +11,7 @@ modules = [
   { name = "beacon/buf", path = "src/beacon/buf.cinch" },
   { name = "beacon/net", path = "src/beacon/net.cinch" },
   { name = "beacon/tls-record", path = "src/beacon/tls-record.cinch" },
+  { name = "beacon/http-proto", path = "src/beacon/http-proto.cinch" },
   { name = "beacon/conn-kernel", path = "src/beacon/conn-kernel.cinch" },
   { name = "beacon/uring", path = "src/beacon/uring.cinch" },
   { name = "main", path = "src/main.cinch" },
