@@ -1,0 +1,88 @@
+-- IPv4 address parsing and non-blocking SO_REUSEPORT TCP listener binding.
+-- Each worker binds its own listener socket so the Linux kernel spreads
+-- incoming connections across workers without an accept mutex.
+
+import beacon/buf (nat-to-u64-clamped, hold-bytes)
+import data/bool
+import data/bytes as bytes
+import data/machine
+import data/nat as nat
+import data/option (Option, Some, None)
+import data/result (Result, Ok, Err)
+import data/string as string
+import engine/reactor/linux as linux
+import engine/types (Fd)
+import prim/atomic (raw-store-u8, raw-store-u32)
+import prim/sys/io/linux as sys-linux
+
+export bind-tcp-reuseport-host
+
+-- Parse one decimal IPv4 octet in [0, 255] starting at byte index `i`.
+parse-octet: Bytes -> Nat -> Nat -> Nat -> Option (U8, Nat)
+parse-octet bs i acc digits =
+  if i >= bytes/len bs then
+    if digits > 0 && acc <= 255 then Some (wrapping-u64-to-u8 (nat-to-u64-clamped acc), i) else None
+  else
+    let b = bytes/get-u8 bs i in
+    if ge-u8 b 48 && le-u8 b 57 then
+      let d = u8-to-nat (wrapping-sub-u8 b 48) in
+      let nxt = acc * 10 + d in
+      if nxt > 255 || digits >= 3 then None
+      else parse-octet bs (i + 1) nxt (digits + 1)
+    else if digits > 0 && acc <= 255 then
+      Some (wrapping-u64-to-u8 (nat-to-u64-clamped acc), i)
+    else None
+
+-- Parse a dotted-quad IPv4 address (or "localhost") into 4 network-order octets.
+parse-ipv4-host: String -> Option (U8, U8, U8, U8)
+parse-ipv4-host host =
+  let norm = if host == "localhost" then "127.0.0.1" else host in
+  let bs = string/to-bytes norm in
+  let n = bytes/len bs in
+  case parse-octet bs 0 0 0 of
+    None -> None
+    Some (a, i1) ->
+      if i1 >= n || ne-u8 (bytes/get-u8 bs i1) 46 then None
+      else case parse-octet bs (i1 + 1) 0 0 of
+        None -> None
+        Some (b, i2) ->
+          if i2 >= n || ne-u8 (bytes/get-u8 bs i2) 46 then None
+          else case parse-octet bs (i2 + 1) 0 0 of
+            None -> None
+            Some (c, i3) ->
+              if i3 >= n || ne-u8 (bytes/get-u8 bs i3) 46 then None
+              else case parse-octet bs (i3 + 1) 0 0 of
+                None -> None
+                Some (d, i4) -> if i4 == n then Some (a, b, c, d) else None
+
+-- Bind a non-blocking, close-on-exec IPv4 TCP listener with SO_REUSEADDR,
+-- SO_REUSEPORT, and TCP_NODELAY on the exact configured host:port.
+bind-tcp-reuseport-host: String -> U16 -> I32 -> [IO, MVar] Result String Fd
+bind-tcp-reuseport-host host port backlog = case parse-ipv4-host host of
+  None -> Err (string/concat "uring server: server.host must be an IPv4 address or localhost: " host)
+  Some (a, b, c, d) -> do
+    let scratch-buf = bytes/new 32
+    let scratch = bytes/bytes-data scratch-buf
+    let one-addr = scratch
+    let sa-addr = wrapping-add-i64 scratch 16
+    _ <- raw-store-u32 one-addr 1
+    -- Populate AF_INET + big-endian port, then write the 4 IPv4 octets into sin_addr.
+    _ <- linux/write-sockaddr-in-any sa-addr port
+    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 4) a
+    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 5) b
+    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 6) c
+    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 7) d
+    let stype = bit-or-i64 (bit-or-i64 sys-linux/sock-stream sys-linux/sock-nonblock) sys-linux/sock-cloexec
+    fd <- sys-linux/socket sys-linux/af-inet stype 0
+    res <- if sys-linux/is-err fd then Err "uring server: socket() failed"
+      else do
+        r1 <- sys-linux/setsockopt fd sys-linux/sol-socket sys-linux/so-reuseaddr one-addr 4
+        r2 <- sys-linux/setsockopt fd sys-linux/sol-socket sys-linux/so-reuseport one-addr 4
+        r3 <- sys-linux/setsockopt fd sys-linux/ipproto-tcp sys-linux/tcp-nodelay one-addr 4
+        r4 <- sys-linux/bind fd sa-addr 16
+        r5 <- if sys-linux/is-err r4 then r4 else sys-linux/listen fd (i32-to-i64 backlog)
+        if sys-linux/is-err r1 || sys-linux/is-err r2 || sys-linux/is-err r3 || sys-linux/is-err r4 || sys-linux/is-err r5 then do
+            _ <- sys-linux/close fd
+            Err (string/concat "uring server: failed to bind listener on " host)
+          else Ok (Fd (wrapping-i64-to-i32 fd))
+    hold-bytes scratch-buf res

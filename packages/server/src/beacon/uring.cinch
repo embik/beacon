@@ -1,8 +1,11 @@
 -- Non-blocking per-worker Linux `io_uring` event loop with `SO_REUSEPORT`,
 -- `Net.Tls.Fast` TLS 1.3 + ALPN (`h2`, `http/1.1`), and `Net.Http.V2.Conn`.
 
+import beacon/buf
 import beacon/config (ServerConfig, StaticConfig)
 import beacon/conn-kernel
+import beacon/net (bind-tcp-reuseport-host)
+import beacon/tls-record (seal-tls-range, seal-tls-records, decrypt-tls-records)
 import beacon/log
 import beacon/static (handle-static-parts)
 import crypto/tls as tls
@@ -29,8 +32,6 @@ import net/http/v2/frame as h2-frame
 import net/http/priority as prio
 import net/http/v2/stream as h2-stream
 import net/tls/fast as tls-fast
-import prim/atomic (raw-load-u8, raw-store-u8, raw-store-u32)
-import prim/sys/io/linux as sys-linux
 import text/http as http
 
 export listen-and-serve-uring-tls, listen-and-serve-uring-plain
@@ -86,155 +87,6 @@ token-tag raw = wrapping-shr-u64 raw 32
 
 token-fd: U64 -> I32
 token-fd raw = wrapping-u32-to-i32 (wrapping-u64-to-u32 raw)
-
-nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case nat/checked-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
-
-nat-to-u32-clamped: Nat -> U32
-nat-to-u32-clamped n = wrapping-u64-to-u32 (nat-to-u64-clamped n)
-
-nat-to-u16-clamped: Nat -> U16
-nat-to-u16-clamped n = wrapping-u64-to-u16 (nat-to-u64-clamped n)
-
-u32-to-nat: U32 -> Nat
-u32-to-nat u =
-  let i = u32-to-i64 u in
-  if i < 0 then 0 else nat/from-i64 i
-
-i32-to-nat: I32 -> Nat
-i32-to-nat v =
-  let i = i32-to-i64 v in
-  if i < 0 then 0 else nat/from-i64 i
-
-slice-bytes: Bytes -> Nat -> Nat -> Bytes
-slice-bytes b start stop =
-  if start <= stop && stop <= bytes/len b then
-    let out = bytes/new (stop - start) in
-    let _ = bytes/copy-range out b 0 start (stop - start) in
-    out
-  else bytes/new 0
-
-#[inline(never)]
-hold-bytes: forall a. Bytes -> a -> a
-hold-bytes b res =
-  let _ = bytes/len b in
-  res
-
-copy-ptr-into-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
-copy-ptr-into-bytes addr dst i len =
-  if i >= len then ()
-  else do
-    b <- raw-load-u8 (wrapping-add-i64 addr (wrapping-u64-to-i64 (nat-to-u64-clamped i)))
-    let _ = if i < bytes/len dst then bytes/set-u8 dst i b else ()
-    copy-ptr-into-bytes addr dst (i + 1) len
-
-read-ptr-bytes: I64 -> Nat -> [MVar] Bytes
-read-ptr-bytes addr len =
-  if len == 0 then bytes/new 0
-  else do
-    let dst = bytes/new len
-    copy-ptr-into-bytes addr dst 0 len
-    dst
-
-read-ptr-string: I64 -> U32 -> U32 -> [MVar] String
-read-ptr-string base-addr off len =
-  let n = u32-to-nat len in
-  if n == 0 then ""
-  else do
-    bs <- read-ptr-bytes (wrapping-add-i64 base-addr (u32-to-i64 off)) n
-    case string/from-bytes bs of
-      Some s -> s
-      None -> ""
-
--- ---------------------------------------------------------------------------
--- TLS 1.3 record framing (decrypt + seal) over Net.Tls.Fast.
--- ---------------------------------------------------------------------------
-
--- Seal arbitrary plaintext into 16 KiB TLS 1.3 application_data records.
-#[diverges]
-seal-loop: tls-fast/Conn -> Bytes -> Nat -> Nat -> Bytes -> Nat -> [MVar] (Bytes, Nat)
-seal-loop fast plain src-off total out out-off =
-  if src-off >= total then (out, out-off)
-  else do
-    let rem = total - src-off
-    let chunk = if rem > 16384 then 16384 else rem
-    let rec-addr = wrapping-add-i64 (bytes/bytes-data out) (wrapping-u64-to-i64 (nat-to-u64-clamped out-off))
-    let src-addr = wrapping-add-i64 (bytes/bytes-data plain) (wrapping-u64-to-i64 (nat-to-u64-clamped src-off))
-    wlen <- tls-fast/conn-seal-from fast rec-addr src-addr (nat-to-u32-clamped chunk) 23
-    let _ = hold-bytes plain (hold-bytes out wlen)
-    if eq-u32 wlen 0 then (out, out-off)
-      else seal-loop fast plain (src-off + chunk) total out (out-off + u32-to-nat wlen)
-
-seal-tls-range: tls-fast/Conn -> Bytes -> Nat -> [MVar] Bytes
-seal-tls-range fast plain total =
-  if total == 0 || total > bytes/len plain then bytes/new 0
-  else do
-    let num-recs = ((total - 1) / 16384) + 1
-    let exact-len = total + num-recs * 22
-    let out = bytes/new exact-len
-    (filled, used) <- seal-loop fast plain 0 total out 0
-    if used == exact-len then filled else slice-bytes filled 0 used
-
-seal-tls-records: tls-fast/Conn -> Bytes -> [MVar] Bytes
-seal-tls-records fast plain = seal-tls-range fast plain (bytes/len plain)
-
--- Decrypt all complete TLS 1.3 records in `buf`.
--- Returns (ok, peer-closed, decrypted-plaintext, remaining-partial-wire).
-#[diverges]
-decrypt-tls-loop: tls-fast/Conn -> Bytes -> Nat -> List Bytes -> [MVar] (Bool, Bool, List Bytes, Bytes)
-decrypt-tls-loop fast buf off acc =
-  let total = bytes/len buf in
-  if off + 5 > total then
-    (True, False, acc, slice-bytes buf off total)
-  else
-    let rtype = bytes/get-u8 buf off in
-    let len-hi = u8-to-nat (bytes/get-u8 buf (off + 3)) in
-    let len-lo = u8-to-nat (bytes/get-u8 buf (off + 4)) in
-    let rec-len = len-hi * 256 + len-lo in
-    let wire-len = 5 + rec-len in
-    if off + wire-len > total then
-      (True, False, acc, slice-bytes buf off total)
-    else if eq-u8 rtype 20 then
-      -- TLS 1.3 middlebox compatibility ChangeCipherSpec: skip.
-      decrypt-tls-loop fast buf (off + wire-len) acc
-    else if eq-u8 rtype 21 then
-      -- Plaintext alert: close cleanly.
-      (True, True, acc, bytes/new 0)
-    else if eq-u8 rtype 23 then do
-      let rec-addr = wrapping-add-i64 (bytes/bytes-data buf) (wrapping-u64-to-i64 (nat-to-u64-clamped off))
-      rec <- tls-fast/fast-conn-open-in-place fast rec-addr (nat-to-u32-clamped wire-len)
-      let _ = hold-bytes buf rec.ok
-      if eq-u8 rec.ok 0 then
-        (False, True, acc, bytes/new 0)
-        else if eq-u8 rec.inner-type 23 then do
-          plain <- read-ptr-bytes rec.addr (u32-to-nat rec.payload-len)
-          let _ = hold-bytes buf (bytes/len plain)
-          decrypt-tls-loop fast buf (off + wire-len) (Cons plain acc)
-        else if eq-u8 rec.inner-type 21 then
-          (True, True, acc, bytes/new 0)
-        else
-          decrypt-tls-loop fast buf (off + wire-len) acc
-    else
-      (False, True, acc, bytes/new 0)
-
-u8-to-nat: U8 -> Nat
-u8-to-nat b = u32-to-nat (u8-to-u32 b)
-
-reverse-list: forall a. List a -> List a -> List a
-reverse-list xs acc = case xs of
-  Nil -> acc
-  Cons x rest -> reverse-list rest (Cons x acc)
-
-decrypt-tls-records: tls-fast/Conn -> Bytes -> [MVar] (Bool, Bool, Bytes, Bytes)
-decrypt-tls-records fast buf = do
-  (ok, closed, rev-chunks, rem) <- decrypt-tls-loop fast buf 0 Nil
-  let plain = case rev-chunks of
-        Nil -> bytes/new 0
-        Cons single Nil -> single
-        _ -> bytes-build/concat (reverse-list rev-chunks Nil)
-  (ok, closed, plain, rem)
 
 -- ---------------------------------------------------------------------------
 -- HTTP/2 header extraction, HPACK response encoding, and plaintext frame step.
@@ -870,76 +722,6 @@ reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock dclock date-hdr max-conn
       now-ns <- clock/monotonic-ns
       (next-conns, next-date) <- process-cqes rx listen-fd tls-opt srv-cfg st-cfg mclock dclock date-hdr max-conns tx-scratch tx-cap cqe-buf ts-buf now-ns 0 n conns
       reactor-loop rx listen-fd tls-opt srv-cfg st-cfg mclock dclock next-date max-conns tx-scratch tx-cap cqe-buf ts-buf next-conns
-
--- Parse one decimal IPv4 octet in [0, 255] starting at byte index `i`.
-parse-octet: Bytes -> Nat -> Nat -> Nat -> Option (U8, Nat)
-parse-octet bs i acc digits =
-  if i >= bytes/len bs then
-    if digits > 0 && acc <= 255 then Some (wrapping-u64-to-u8 (nat-to-u64-clamped acc), i) else None
-  else
-    let b = bytes/get-u8 bs i in
-    if ge-u8 b 48 && le-u8 b 57 then
-      let d = u8-to-nat (wrapping-sub-u8 b 48) in
-      let nxt = acc * 10 + d in
-      if nxt > 255 || digits >= 3 then None
-      else parse-octet bs (i + 1) nxt (digits + 1)
-    else if digits > 0 && acc <= 255 then
-      Some (wrapping-u64-to-u8 (nat-to-u64-clamped acc), i)
-    else None
-
--- Parse a dotted-quad IPv4 address (or "localhost") into its 4 network-order octets.
-parse-ipv4-host: String -> Option (U8, U8, U8, U8)
-parse-ipv4-host host =
-  let norm = if host == "localhost" then "127.0.0.1" else host in
-  let bs = string/to-bytes norm in
-  let n = bytes/len bs in
-  case parse-octet bs 0 0 0 of
-    None -> None
-    Some (a, i1) ->
-      if i1 >= n || ne-u8 (bytes/get-u8 bs i1) 46 then None
-      else case parse-octet bs (i1 + 1) 0 0 of
-        None -> None
-        Some (b, i2) ->
-          if i2 >= n || ne-u8 (bytes/get-u8 bs i2) 46 then None
-          else case parse-octet bs (i2 + 1) 0 0 of
-            None -> None
-            Some (c, i3) ->
-              if i3 >= n || ne-u8 (bytes/get-u8 bs i3) 46 then None
-              else case parse-octet bs (i3 + 1) 0 0 of
-                None -> None
-                Some (d, i4) -> if i4 == n then Some (a, b, c, d) else None
-
--- Bind a non-blocking SO_REUSEPORT IPv4 TCP socket to the exact configured host:port.
--- Each worker creates its own listener so the kernel distributes accepts across cores.
-bind-tcp-reuseport-host: String -> U16 -> I32 -> [IO, MVar] Result String Fd
-bind-tcp-reuseport-host host port backlog = case parse-ipv4-host host of
-  None -> Err (string/concat "uring server: server.host must be an IPv4 address or localhost: " host)
-  Some (a, b, c, d) -> do
-    let scratch-buf = bytes/new 32
-    let scratch = bytes/bytes-data scratch-buf
-    let one-addr = scratch
-    let sa-addr = wrapping-add-i64 scratch 16
-    _ <- raw-store-u32 one-addr 1
-    -- Populate AF_INET + big-endian port, then write the 4 IPv4 octets into sin_addr.
-    _ <- linux/write-sockaddr-in-any sa-addr port
-    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 4) a
-    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 5) b
-    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 6) c
-    _ <- raw-store-u8 (wrapping-add-i64 sa-addr 7) d
-    let stype = bit-or-i64 (bit-or-i64 sys-linux/sock-stream sys-linux/sock-nonblock) sys-linux/sock-cloexec
-    fd <- sys-linux/socket sys-linux/af-inet stype 0
-    res <- if sys-linux/is-err fd then Err "uring server: socket() failed"
-      else do
-        r1 <- sys-linux/setsockopt fd sys-linux/sol-socket sys-linux/so-reuseaddr one-addr 4
-        r2 <- sys-linux/setsockopt fd sys-linux/sol-socket sys-linux/so-reuseport one-addr 4
-        r3 <- sys-linux/setsockopt fd sys-linux/ipproto-tcp sys-linux/tcp-nodelay one-addr 4
-        r4 <- sys-linux/bind fd sa-addr 16
-        r5 <- if sys-linux/is-err r4 then r4 else sys-linux/listen fd (i32-to-i64 backlog)
-        if sys-linux/is-err r1 || sys-linux/is-err r2 || sys-linux/is-err r3 || sys-linux/is-err r4 || sys-linux/is-err r5 then do
-            _ <- sys-linux/close fd
-            Err (string/concat "uring server: failed to bind listener on " host)
-          else Ok (Fd (wrapping-i64-to-i32 fd))
-    hold-bytes scratch-buf res
 
 run-uring-worker: Option tls/Config -> ServerConfig -> Nat -> StaticConfig -> [IO, MVar] Result String Unit
 run-uring-worker tls-opt srv-cfg max-conns st-cfg =

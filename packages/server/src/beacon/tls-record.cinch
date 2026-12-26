@@ -1,0 +1,94 @@
+-- TLS 1.3 record framing (in-place decryption and exact-size sealing) over
+-- `Net.Tls.Fast` AEAD keys.
+
+import beacon/buf (nat-to-u64-clamped, nat-to-u32-clamped, slice-bytes, hold-bytes, read-ptr-bytes, reverse-list)
+import data/bool
+import data/bytes as bytes
+import data/bytes/build as bytes-build
+import data/list (List, Nil, Cons)
+import data/machine
+import data/nat as nat
+import net/tls/fast as tls-fast
+
+export seal-tls-range, seal-tls-records, decrypt-tls-records
+
+-- Encrypt plaintext in <= 16 KiB TLS 1.3 application_data records (type 23).
+#[diverges]
+seal-loop: tls-fast/Conn -> Bytes -> Nat -> Nat -> Bytes -> Nat -> [MVar] (Bytes, Nat)
+seal-loop fast plain src-off total out out-off =
+  if src-off >= total then (out, out-off)
+  else do
+    let rem = total - src-off
+    let chunk = if rem > 16384 then 16384 else rem
+    let rec-addr = wrapping-add-i64 (bytes/bytes-data out) (wrapping-u64-to-i64 (nat-to-u64-clamped out-off))
+    let src-addr = wrapping-add-i64 (bytes/bytes-data plain) (wrapping-u64-to-i64 (nat-to-u64-clamped src-off))
+    wlen <- tls-fast/conn-seal-from fast rec-addr src-addr (nat-to-u32-clamped chunk) 23
+    let _ = hold-bytes plain (hold-bytes out wlen)
+    if eq-u32 wlen 0 then (out, out-off)
+      else seal-loop fast plain (src-off + chunk) total out (out-off + u32-to-nat wlen)
+
+-- Seal plain[0..total) into an exact-sized ciphertext buffer (avoiding a trailing copy).
+-- Every TLS 1.3 AEAD record adds exactly 22 bytes: 5 header + 1 inner type + 16 tag.
+seal-tls-range: tls-fast/Conn -> Bytes -> Nat -> [MVar] Bytes
+seal-tls-range fast plain total =
+  if total == 0 || total > bytes/len plain then bytes/new 0
+  else do
+    let num-recs = ((total - 1) / 16384) + 1
+    let exact-len = total + num-recs * 22
+    let out = bytes/new exact-len
+    (filled, used) <- seal-loop fast plain 0 total out 0
+    if used == exact-len then filled else slice-bytes filled 0 used
+
+seal-tls-records: tls-fast/Conn -> Bytes -> [MVar] Bytes
+seal-tls-records fast plain = seal-tls-range fast plain (bytes/len plain)
+
+-- Decrypt all complete TLS 1.3 records in `buf` in-place (zero per-record copy).
+-- Record wire layout: [type:1][legacy_ver:2][len_hi:1][len_lo:1][payload:len].
+-- Returns (ok, peer-closed, reversed-plaintext-chunks, remaining-partial-wire).
+#[diverges]
+decrypt-tls-loop: tls-fast/Conn -> Bytes -> Nat -> List Bytes -> [MVar] (Bool, Bool, List Bytes, Bytes)
+decrypt-tls-loop fast buf off acc =
+  let total = bytes/len buf in
+  if off + 5 > total then
+    (True, False, acc, slice-bytes buf off total)
+  else
+    let rtype = bytes/get-u8 buf off in
+    let len-hi = u8-to-nat (bytes/get-u8 buf (off + 3)) in
+    let len-lo = u8-to-nat (bytes/get-u8 buf (off + 4)) in
+    let rec-len = len-hi * 256 + len-lo in
+    let wire-len = 5 + rec-len in
+    if off + wire-len > total then
+      (True, False, acc, slice-bytes buf off total)
+    else if eq-u8 rtype 20 then
+      -- RFC 8446 §5: ignore middlebox-compatibility ChangeCipherSpec records.
+      decrypt-tls-loop fast buf (off + wire-len) acc
+    else if eq-u8 rtype 21 then
+      -- Plaintext Alert record: close cleanly.
+      (True, True, acc, bytes/new 0)
+    else if eq-u8 rtype 23 then do
+      let rec-addr = wrapping-add-i64 (bytes/bytes-data buf) (wrapping-u64-to-i64 (nat-to-u64-clamped off))
+      rec <- tls-fast/fast-conn-open-in-place fast rec-addr (nat-to-u32-clamped wire-len)
+      let _ = hold-bytes buf rec.ok
+      if eq-u8 rec.ok 0 then
+        (False, True, acc, bytes/new 0)
+        else if eq-u8 rec.inner-type 23 then do
+          plain <- read-ptr-bytes rec.addr (u32-to-nat rec.payload-len)
+          let _ = hold-bytes buf (bytes/len plain)
+          decrypt-tls-loop fast buf (off + wire-len) (Cons plain acc)
+        else if eq-u8 rec.inner-type 21 then
+          -- Encrypted close_notify or fatal Alert: stop reading.
+          (True, True, acc, bytes/new 0)
+        else
+          -- Ignore post-handshake messages (e.g. NewSessionTicket, inner type 22).
+          decrypt-tls-loop fast buf (off + wire-len) acc
+    else
+      (False, True, acc, bytes/new 0)
+
+decrypt-tls-records: tls-fast/Conn -> Bytes -> [MVar] (Bool, Bool, Bytes, Bytes)
+decrypt-tls-records fast buf = do
+  (ok, closed, rev-chunks, rem) <- decrypt-tls-loop fast buf 0 Nil
+  let plain = case rev-chunks of
+        Nil -> bytes/new 0
+        Cons single Nil -> single
+        _ -> bytes-build/concat (reverse-list rev-chunks Nil)
+  (ok, closed, plain, rem)

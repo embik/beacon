@@ -1,0 +1,78 @@
+-- Low-level byte buffer, pointer-copy, and integer-clamping helpers shared
+-- across Beacon's io_uring, TLS framing, and HTTP/2 modules.
+
+import data/bool
+import data/bytes as bytes
+import data/list (List, Nil, Cons)
+import data/machine
+import data/nat as nat
+import data/option (Option, Some, None)
+import data/string as string
+import prim/atomic (raw-load-u8)
+
+export nat-to-u64-clamped, nat-to-u32-clamped, nat-to-u16-clamped, i32-to-nat
+export slice-bytes, hold-bytes, read-ptr-bytes, read-ptr-string, reverse-list
+
+nat-to-u64-clamped: Nat -> U64
+nat-to-u64-clamped n = case nat/checked-to-i64 n of
+  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
+  None -> max-bound-u64
+
+nat-to-u32-clamped: Nat -> U32
+nat-to-u32-clamped n = wrapping-u64-to-u32 (nat-to-u64-clamped n)
+
+nat-to-u16-clamped: Nat -> U16
+nat-to-u16-clamped n = wrapping-u64-to-u16 (nat-to-u64-clamped n)
+
+i32-to-nat: I32 -> Nat
+i32-to-nat v =
+  let i = i32-to-i64 v in
+  if i < 0 then 0 else nat/from-i64 i
+
+-- Copy [start, stop) from a Bytes buffer into a fresh Bytes allocation.
+slice-bytes: Bytes -> Nat -> Nat -> Bytes
+slice-bytes b start stop =
+  if start <= stop && stop <= bytes/len b then
+    let out = bytes/new (stop - start) in
+    let _ = bytes/copy-range out b 0 start (stop - start) in
+    out
+  else bytes/new 0
+
+-- Pin a Bytes value alive across raw-pointer operations so Perceus RC does not
+-- reclaim the backing buffer before the syscall or DMA read completes.
+#[inline(never)]
+hold-bytes: forall a. Bytes -> a -> a
+hold-bytes b res =
+  let _ = bytes/len b in
+  res
+
+copy-ptr-into-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
+copy-ptr-into-bytes addr dst i len =
+  if i >= len then ()
+  else do
+    b <- raw-load-u8 (wrapping-add-i64 addr (wrapping-u64-to-i64 (nat-to-u64-clamped i)))
+    let _ = if i < bytes/len dst then bytes/set-u8 dst i b else ()
+    copy-ptr-into-bytes addr dst (i + 1) len
+
+read-ptr-bytes: I64 -> Nat -> [MVar] Bytes
+read-ptr-bytes addr len =
+  if len == 0 then bytes/new 0
+  else do
+    let dst = bytes/new len
+    copy-ptr-into-bytes addr dst 0 len
+    dst
+
+read-ptr-string: I64 -> U32 -> U32 -> [MVar] String
+read-ptr-string base-addr off len =
+  let n = u32-to-nat len in
+  if n == 0 then ""
+  else do
+    bs <- read-ptr-bytes (wrapping-add-i64 base-addr (u32-to-i64 off)) n
+    case string/from-bytes bs of
+      Some s -> s
+      None -> ""
+
+reverse-list: forall a. List a -> List a -> List a
+reverse-list xs acc = case xs of
+  Nil -> acc
+  Cons x rest -> reverse-list rest (Cons x acc)
